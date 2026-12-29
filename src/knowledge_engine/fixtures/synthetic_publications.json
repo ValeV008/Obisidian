@@ -1,0 +1,22 @@
+[
+  {
+    "pmid": null,
+    "fixture_id": "synthetic-amber-positive",
+    "doi": null,
+    "title": "Synthetic fixture: amber light and symbol sorting experiment",
+    "authors": null,
+    "journal": null,
+    "year": null,
+    "abstract": "Fictional experiment. Adults were randomized to alternating amber or steady desk lights. Among 40 participants, amber lights improved symbol sorting accuracy by 4 percentage points."
+  },
+  {
+    "pmid": null,
+    "fixture_id": "synthetic-amber-negative",
+    "doi": null,
+    "title": "Synthetic fixture: opposing amber light and symbol sorting experiment",
+    "authors": null,
+    "journal": null,
+    "year": null,
+    "abstract": "Fictional experiment. Adults were randomized to alternating amber or steady desk lights. Among 50 participants, amber lights reduced symbol sorting accuracy by 3 percentage points."
+  }
+]
