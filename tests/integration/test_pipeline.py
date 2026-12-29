@@ -16,6 +16,7 @@ from knowledge_engine.providers.demo import (
     DemoReasoner,
 )
 from knowledge_engine.store import Store
+from knowledge_engine.vault import Vault, render
 from knowledge_engine.workflow import Workflow
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,12 +45,15 @@ def test_full_cli_demo_and_idempotent_export(tmp_path):
     vault = tmp_path / "vault"
     exported = {path: path.read_bytes() for path in vault.rglob("*.md")}
     assert len(exported) == 11
+    assert any(path.name.startswith("Alternating amber desk lights") for path in exported)
+    links = []
     for note in exported.values():
         content = note.decode()
         assert "Synthetic demonstration data" in content
         assert "knowledge_engine_generated: true" in content
-        for match in re.finditer(r"\[\[([A-Za-z0-9/-]+)\|", content):
-            assert (vault / f"{match[1]}.md").is_file()
+        links.extend(re.findall(r"\[\[([^|\]\n]+)\|", content))
+    assert links
+    assert all(vault / f"{target}.md" in exported for target in links)
     status = json.loads(cli(tmp_path, "status").output)
     assert status["sources"] == 1
     assert status["claims"] == 2
@@ -70,6 +74,34 @@ def test_full_cli_demo_and_idempotent_export(tmp_path):
     assert "Updated 0 generated notes" in repeated.output
     assert {path: path.read_bytes() for path in vault.rglob("*.md")} == exported
     assert json.loads(cli(tmp_path, "status").output) == status
+
+
+def test_sync_upgrades_hash_named_notes_and_preserves_edited_notes(tmp_path):
+    assert cli(tmp_path, "process", str(SAMPLE)).exit_code == 0
+    store = Store(tmp_path / "engine.db", Mode.DEMO)
+    try:
+        legacy_root = tmp_path / "legacy-vault"
+        vault = Vault(legacy_root, store)
+        vault.initialize()
+        legacy = render(store)
+        for note in legacy:
+            vault._write(note)
+        claim = next(note for note in legacy if note.tag == "claim")
+        edited_path = legacy_root / f"{claim.path}.md"
+        original = edited_path.read_bytes()
+        edited = original + b"\nPersonal annotation\n"
+        edited_path.write_bytes(edited)
+
+        assert vault.sync()[1] == [f"Preserved manually authored or edited note {claim.path}.md."]
+        assert edited_path.read_bytes() == edited
+
+        edited_path.write_bytes(original)
+        assert vault.sync()[1] == []
+        assert not edited_path.exists()
+        assert len(list(legacy_root.rglob("*.md"))) == len(legacy)
+        assert vault.sync() == (0, [])
+    finally:
+        store.close()
 
 
 def test_cross_source_duplicate_merges_only_equivalent_claim(tmp_path):

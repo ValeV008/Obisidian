@@ -99,7 +99,13 @@ Global options go before the command, for example
 `.knowledge-engine.json` ownership marker tied to the database. Back up these together and keep
 manual notes in the same vault under their own names. The exporter reports a conflict when it
 encounters a manual or edited generated note, preserves that file, and continues exporting other
-notes. It performs no automatic deletions.
+notes.
+
+Generated notes use readable filenames in Obsidian's graph. To refresh a vault created with
+hash-only filenames, run `uv run --offline knowledge sync` or
+`uv run --offline knowledge --demo sync` for the demo. Sync moves unedited generated notes to the
+readable paths and refreshes generated links. Update any links you wrote by hand that target the
+old filenames.
 
 The MVP uses exact contextual claim keys and bounded, abstract-only searches. Conclusions are
 provisional research summaries. Every assessment is queued for human review, including health

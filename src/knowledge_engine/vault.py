@@ -5,6 +5,7 @@ import json
 import os
 import re
 import tempfile
+import unicodedata
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -17,6 +18,8 @@ from .store import Store
 GENERATED = "knowledge_engine_generated: true\n"
 BANNER = "**Synthetic demonstration data. All studies and findings are fictional.**\n\n"
 CONCEPT_FOLDERS = {"topic": "Topics", "problem": "Problems", "solution": "Solutions"}
+WIKI_TARGET = re.compile(r"(?<=\[\[)[A-Za-z0-9/-]+(?=\|)")
+FILENAME = re.compile(r"[\w -]+")
 ESCAPES = str.maketrans(
     {
         "&": "&amp;",
@@ -55,6 +58,12 @@ def text(value: object) -> str:
 
 def link(path: str, label: str) -> str:
     return f"[[{path}|{text(label)}]]"
+
+
+def readable_stem(title: str, fallback: str) -> str:
+    normalized = unicodedata.normalize("NFC", title)
+    stem = " ".join(re.sub(r"[^\w -]+", " ", normalized).split())
+    return stem.encode()[:120].decode(errors="ignore").strip(" -_") or fallback.capitalize()
 
 
 def listing(title: str, values: Iterable[str]) -> str:
@@ -339,19 +348,40 @@ class Vault:
             finally:
                 temp.unlink(missing_ok=True)
 
-    def _write(self, note: Note) -> bool:
-        parts = PurePosixPath(note.path).parts
-        if not parts or any(not re.fullmatch(r"[A-Za-z0-9-]+", part) for part in parts):
+    def _target(self, path: str, *, create: bool = False) -> Path:
+        parts = PurePosixPath(path).parts
+        if (
+            not parts
+            or any(not re.fullmatch(r"[A-Za-z0-9-]+", part) for part in parts[:-1])
+            or not FILENAME.fullmatch(parts[-1])
+        ):
             raise EngineError("Unsafe generated note path.")
         directory = self.root
         for part in parts[:-1]:
             directory = directory / part
             if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
                 raise EngineError(f"Unsafe vault directory {directory.relative_to(self.root)}.")
-            directory.mkdir(exist_ok=True)
+            if create:
+                directory.mkdir(exist_ok=True)
         target = directory / f"{parts[-1]}.md"
         if target.is_symlink() or (target.exists() and not target.is_file()):
-            raise EngineError(f"Unsafe vault target {note.path}.md.")
+            raise EngineError(f"Unsafe vault target {path}.md.")
+        return target
+
+    def _owned(self, content: bytes, note_id: str) -> bool:
+        header = f"---\n{GENERATED}knowledge_engine_digest: "
+        if not content.startswith(header.encode()):
+            return False
+        try:
+            signature, body = content.decode().removeprefix(header).split("\n", 1)
+        except ValueError:
+            return False
+        owner = f"knowledge_engine_owner: {self.store.instance_id}\n"
+        return body.startswith(owner + f"id: {json.dumps(note_id)}\n") and signature == digest(body)
+
+    def _write(self, note: Note, *, path: str | None = None) -> bool:
+        path = note.path if path is None else path
+        target = self._target(path, create=True)
         synthetic = self.store.mode == Mode.DEMO
         banner = BANNER if synthetic else ""
         metadata = (
@@ -368,24 +398,25 @@ class Vault:
             current = target.read_bytes()
             if current == updated:
                 return False
-            try:
-                signature, old_body = current.decode().removeprefix(header).split("\n", 1)
-            except ValueError:
-                signature, old_body = "", ""
-            owner = f"knowledge_engine_owner: {self.store.instance_id}\n"
-            if (
-                not current.startswith(header.encode())
-                or not old_body.startswith(owner + f"id: {json.dumps(note.path)}\n")
-                or signature != digest(old_body)
-            ):
-                raise EngineError(f"Preserved manually authored or edited note {note.path}.md.")
+            if not self._owned(current, note.path):
+                raise EngineError(f"Preserved manually authored or edited note {path}.md.")
             self._atomic(target, updated, new=False)
         else:
             try:
                 self._atomic(target, updated, new=True)
             except FileExistsError:
-                raise EngineError(f"Preserved newly created file {note.path}.md.") from None
+                raise EngineError(f"Preserved newly created file {path}.md.") from None
         return True
+
+    def _destination(self, note: Note, legacy: Path) -> str:
+        if note.tag == "index":
+            return note.path
+        folder, _, _ = note.path.rpartition("/")
+        suffix = digest(note.path)[:12]
+        existing = sorted(legacy.parent.glob(f"* - {suffix}.md"))
+        if existing:
+            return f"{folder}/{existing[0].stem}"
+        return f"{folder}/{readable_stem(note.title, note.tag)} - {suffix}"
 
     def sync(self) -> tuple[int, list[str]]:
         self.initialize()
@@ -393,9 +424,39 @@ class Vault:
         conflicts = []
         # Serialize export snapshots with stage commits from this database.
         with self.store.transaction():
-            for note in render(self.store):
+            notes = render(self.store)
+            destinations = {}
+            legacy_notes = []
+            for note in notes:
                 try:
-                    updated += self._write(note)
+                    legacy = self._target(note.path)
+                    destination = self._destination(note, legacy)
+                    if destination != note.path and legacy.exists():
+                        if not self._owned(legacy.read_bytes(), note.path):
+                            raise EngineError(
+                                f"Preserved manually authored or edited note {note.path}.md."
+                            )
+                        legacy_notes.append(note.path)
+                    destinations[note.path] = destination
                 except EngineError as exc:
                     conflicts.append(str(exc))
+
+            for note in notes:
+                if note.path not in destinations:
+                    continue
+                try:
+                    body = WIKI_TARGET.sub(
+                        lambda match: destinations.get(match[0], match[0]), note.body
+                    )
+                    updated += self._write(
+                        Note(note.path, note.title, body, note.tag), path=destinations[note.path]
+                    )
+                except EngineError as exc:
+                    conflicts.append(str(exc))
+
+            if not conflicts:
+                for note_id in legacy_notes:
+                    legacy = self._target(note_id)
+                    if legacy.exists() and self._owned(legacy.read_bytes(), note_id):
+                        legacy.unlink()
         return updated, conflicts
