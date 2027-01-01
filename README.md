@@ -101,8 +101,8 @@ manual notes in the same vault under their own names. The exporter reports a con
 encounters a manual or edited generated note, preserves that file, and continues exporting other
 notes.
 
-Generated notes use readable filenames in Obsidian's graph. To refresh a vault created with
-hash-only filenames, run `uv run --offline knowledge sync` or
+Generated notes use short titles in Obsidian's graph and keep the full titles inside each note.
+To refresh a vault created with hashed filenames, run `uv run --offline knowledge sync` or
 `uv run --offline knowledge --demo sync` for the demo. Sync moves unedited generated notes to the
 readable paths and refreshes generated links. Update any links you wrote by hand that target the
 old filenames.

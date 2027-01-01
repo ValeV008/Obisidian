@@ -62,3 +62,30 @@ def test_valid_generated_note_replaces_atomically_and_escapes_text(tmp_path: Pat
         assert not vault._write(Note("Topics/example", "New title", "Replacement", "topic"))
     finally:
         store.close()
+
+
+def test_graph_names_avoid_case_insensitive_collisions_and_stay_stable(tmp_path, monkeypatch):
+    store = Store(tmp_path / "engine.db", Mode.PRODUCTION)
+    try:
+        vault = Vault(tmp_path / "vault", store)
+        notes = [Note("Topics/one", "Sleep", "First", "topics")]
+        monkeypatch.setattr("knowledge_engine.vault.render", lambda _: notes)
+        directory = vault.root / "Topics"
+        directory.mkdir(parents=True)
+        manual = directory / "SLEEP.md"
+        manual.write_text("Manual note")
+        assert vault.sync() == (1, [])
+        first = directory / "Sleep - 2.md"
+        assert first.exists()
+
+        notes[:] = [
+            Note("Topics/new", "Sleep", "Second", "topics"),
+            Note("Topics/one", "Updated sleep title", "First", "topics"),
+        ]
+        assert vault.sync() == (2, [])
+        assert manual.read_text() == "Manual note"
+        assert "Updated sleep title" in first.read_text()
+        assert (directory / "Sleep - 3.md").exists()
+        assert vault.sync() == (0, [])
+    finally:
+        store.close()

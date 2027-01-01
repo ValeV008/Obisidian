@@ -57,9 +57,9 @@ serializes its database snapshot with writers and can recover from a partial exp
 run. Ownership metadata and a body hash protect manual
 or edited files. The vault writer checks descendant symlinks and uses same-directory temporary
 files with atomic creation or replacement on filesystems supporting hard links and atomic rename.
-Generated filenames start with a sanitized title and end with a short stable identifier to
-distinguish matching titles. Frontmatter retains the original note ID. Sync retires the old
-ID-only files after writing the new notes and links without conflicts and rechecking ownership.
+Generated filenames use shortened titles with numeric suffixes for collisions. Sync uses the
+original ID in frontmatter to keep assigned names stable. It retires old hashed filenames after
+writing the new notes and links without conflicts and rechecking ownership.
 A manual edit racing an existing-note replacement falls outside the ownership check. Avoid
 editing generated files while syncing.
 

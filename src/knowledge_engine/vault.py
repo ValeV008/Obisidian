@@ -20,6 +20,7 @@ BANNER = "**Synthetic demonstration data. All studies and findings are fictional
 CONCEPT_FOLDERS = {"topic": "Topics", "problem": "Problems", "solution": "Solutions"}
 WIKI_TARGET = re.compile(r"(?<=\[\[)[A-Za-z0-9/-]+(?=\|)")
 FILENAME = re.compile(r"[\w -]+")
+WINDOWS_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³])", re.IGNORECASE)
 ESCAPES = str.maketrans(
     {
         "&": "&amp;",
@@ -63,7 +64,13 @@ def link(path: str, label: str) -> str:
 def readable_stem(title: str, fallback: str) -> str:
     normalized = unicodedata.normalize("NFC", title)
     stem = " ".join(re.sub(r"[^\w -]+", " ", normalized).split())
-    return stem.encode()[:120].decode(errors="ignore").strip(" -_") or fallback.capitalize()
+    limit = 36
+    if len(stem) > limit:
+        clipped = stem[:limit]
+        stem = clipped.rsplit(" ", 1)[0] if stem[limit] != " " and " " in clipped else clipped
+        stem = re.sub(r"(?: (?:a|an|and|for|in|of|on|or|the|to|with))+$", "", stem, flags=re.I)
+    stem = stem.strip(" -_") or fallback.capitalize()
+    return f"{stem} note" if WINDOWS_DEVICE.fullmatch(stem) else stem
 
 
 def listing(title: str, values: Iterable[str]) -> str:
@@ -408,15 +415,45 @@ class Vault:
                 raise EngineError(f"Preserved newly created file {path}.md.") from None
         return True
 
-    def _destination(self, note: Note, legacy: Path) -> str:
-        if note.tag == "index":
-            return note.path
+    def _folder_notes(self, directory: Path) -> tuple[set[str], dict[str, list[str]]]:
+        occupied = set()
+        existing: dict[str, list[str]] = defaultdict(list)
+        owner = f"knowledge_engine_owner: {self.store.instance_id}\n".encode()
+        for path in sorted(directory.iterdir()) if directory.exists() else ():
+            if path.suffix.casefold() != ".md":
+                continue
+            occupied.add(path.stem.casefold())
+            if (
+                path.suffix != ".md"
+                or path.is_symlink()
+                or not path.is_file()
+                or not FILENAME.fullmatch(path.stem)
+            ):
+                continue
+            with path.open("rb") as handle:
+                header = handle.read(512)
+            lines = header.splitlines(keepends=True)
+            if len(lines) < 5 or lines[:2] != [b"---\n", GENERATED.encode()] or lines[3] != owner:
+                continue
+            if not lines[4].startswith(b"id: "):
+                continue
+            filename = path.relative_to(self.root).with_suffix("").as_posix()
+            existing[lines[4].decode(errors="replace")].append(filename)
+        return occupied, existing
+
+    def _destination(self, note: Note, occupied: set[str]) -> str:
         folder, _, _ = note.path.rpartition("/")
-        suffix = digest(note.path)[:12]
-        existing = sorted(legacy.parent.glob(f"* - {suffix}.md"))
-        if existing:
-            return f"{folder}/{existing[0].stem}"
-        return f"{folder}/{readable_stem(note.title, note.tag)} - {suffix}"
+        title = note.title
+        if self.store.mode == Mode.DEMO and note.tag == "evidence":
+            title = f"Demo - {title.removeprefix('Synthetic fixture: ')}"
+        stem = readable_stem(title, note.tag)
+        candidate = stem
+        number = 2
+        while candidate.casefold() in occupied:
+            candidate = f"{stem} - {number}"
+            number += 1
+        occupied.add(candidate.casefold())
+        return f"{folder}/{candidate}"
 
     def sync(self) -> tuple[int, list[str]]:
         self.initialize()
@@ -426,23 +463,46 @@ class Vault:
         with self.store.transaction():
             notes = render(self.store)
             destinations = {}
+            skipped = set()
             legacy_notes = []
+            folders = {}
+            reserved = defaultdict(set)
+            for note in notes:
+                folder, _, stem = note.path.rpartition("/")
+                reserved[folder].add(stem.casefold())
             for note in notes:
                 try:
                     legacy = self._target(note.path)
-                    destination = self._destination(note, legacy)
-                    if destination != note.path and legacy.exists():
-                        if not self._owned(legacy.read_bytes(), note.path):
+                    if note.tag == "index":
+                        destinations[note.path] = note.path
+                        continue
+                    if legacy.parent not in folders:
+                        folders[legacy.parent] = self._folder_notes(legacy.parent)
+                        folders[legacy.parent][0].update(reserved[note.path.rpartition("/")[0]])
+                    occupied, existing = folders[legacy.parent]
+                    previous = existing.get(f"id: {json.dumps(note.path)}\n", [])
+                    suffix = f" - {digest(note.path)[:12]}"
+                    old_paths = [path for path in previous if path.endswith(suffix)]
+                    if legacy.exists():
+                        old_paths.append(note.path)
+                    current_paths = [path for path in previous if path not in old_paths]
+                    for old in old_paths:
+                        if not self._owned(self._target(old).read_bytes(), note.path):
+                            destinations[note.path] = current_paths[0] if current_paths else old
                             raise EngineError(
-                                f"Preserved manually authored or edited note {note.path}.md."
+                                f"Preserved manually authored or edited note {old}.md."
                             )
-                        legacy_notes.append(note.path)
+                    destination = (
+                        current_paths[0] if current_paths else self._destination(note, occupied)
+                    )
                     destinations[note.path] = destination
+                    legacy_notes.extend((old, note.path) for old in old_paths)
                 except EngineError as exc:
                     conflicts.append(str(exc))
+                    skipped.add(note.path)
 
             for note in notes:
-                if note.path not in destinations:
+                if note.path in skipped:
                     continue
                 try:
                     body = WIKI_TARGET.sub(
@@ -455,8 +515,8 @@ class Vault:
                     conflicts.append(str(exc))
 
             if not conflicts:
-                for note_id in legacy_notes:
-                    legacy = self._target(note_id)
+                for old, note_id in legacy_notes:
+                    legacy = self._target(old)
                     if legacy.exists() and self._owned(legacy.read_bytes(), note_id):
                         legacy.unlink()
         return updated, conflicts

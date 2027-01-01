@@ -8,7 +8,7 @@ from typer.testing import CliRunner
 from knowledge_engine.cli import app
 from knowledge_engine.config import EngineError, Settings
 from knowledge_engine.ingestion import LocalTranscripts
-from knowledge_engine.models import Appraisal, Extraction, Mode, Publication, Verdict
+from knowledge_engine.models import Appraisal, Extraction, Mode, Publication, Verdict, digest
 from knowledge_engine.providers.demo import (
     INTERVENTION,
     OPINION,
@@ -45,7 +45,8 @@ def test_full_cli_demo_and_idempotent_export(tmp_path):
     vault = tmp_path / "vault"
     exported = {path: path.read_bytes() for path in vault.rglob("*.md")}
     assert len(exported) == 11
-    assert any(path.name.startswith("Alternating amber desk lights") for path in exported)
+    assert vault / "Claims/Alternating amber desk lights.md" in exported
+    assert all(not re.search(r" - [0-9a-f]{12}$", path.stem) for path in exported)
     links = []
     for note in exported.values():
         content = note.decode()
@@ -76,7 +77,8 @@ def test_full_cli_demo_and_idempotent_export(tmp_path):
     assert json.loads(cli(tmp_path, "status").output) == status
 
 
-def test_sync_upgrades_hash_named_notes_and_preserves_edited_notes(tmp_path):
+@pytest.mark.parametrize("hashed_suffix", [False, True])
+def test_sync_upgrades_hash_named_notes_and_preserves_edited_notes(tmp_path, hashed_suffix):
     assert cli(tmp_path, "process", str(SAMPLE)).exit_code == 0
     store = Store(tmp_path / "engine.db", Mode.DEMO)
     try:
@@ -84,15 +86,22 @@ def test_sync_upgrades_hash_named_notes_and_preserves_edited_notes(tmp_path):
         vault = Vault(legacy_root, store)
         vault.initialize()
         legacy = render(store)
+        legacy_paths = {}
         for note in legacy:
-            vault._write(note)
+            path = note.path
+            if hashed_suffix and note.tag != "index":
+                folder = path.rpartition("/")[0]
+                path = f"{folder}/Previous title - {digest(path)[:12]}"
+            vault._write(note, path=path)
+            legacy_paths[note.path] = path
         claim = next(note for note in legacy if note.tag == "claim")
-        edited_path = legacy_root / f"{claim.path}.md"
+        old_path = legacy_paths[claim.path]
+        edited_path = legacy_root / f"{old_path}.md"
         original = edited_path.read_bytes()
         edited = original + b"\nPersonal annotation\n"
         edited_path.write_bytes(edited)
 
-        assert vault.sync()[1] == [f"Preserved manually authored or edited note {claim.path}.md."]
+        assert vault.sync()[1] == [f"Preserved manually authored or edited note {old_path}.md."]
         assert edited_path.read_bytes() == edited
 
         edited_path.write_bytes(original)
