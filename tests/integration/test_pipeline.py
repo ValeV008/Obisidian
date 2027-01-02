@@ -1,5 +1,6 @@
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -78,7 +79,7 @@ def test_full_cli_demo_and_idempotent_export(tmp_path):
 
 
 @pytest.mark.parametrize("hashed_suffix", [False, True])
-def test_sync_upgrades_hash_named_notes_and_preserves_edited_notes(tmp_path, hashed_suffix):
+def test_sync_recovers_links_and_legacy_files_after_an_edit_conflict(tmp_path, hashed_suffix):
     assert cli(tmp_path, "process", str(SAMPLE)).exit_code == 0
     store = Store(tmp_path / "engine.db", Mode.DEMO)
     try:
@@ -92,22 +93,50 @@ def test_sync_upgrades_hash_named_notes_and_preserves_edited_notes(tmp_path, has
             if hashed_suffix and note.tag != "index":
                 folder = path.rpartition("/")[0]
                 path = f"{folder}/Previous title - {digest(path)[:12]}"
-            vault._write(note, path=path)
             legacy_paths[note.path] = path
-        claim = next(note for note in legacy if note.tag == "claim")
-        old_path = legacy_paths[claim.path]
+        wiki_target = re.compile(r"(?<=\[\[)([^|\]\n]+)(?=\|)")
+        for note in legacy:
+            body = wiki_target.sub(lambda match: legacy_paths[match[0]], note.body)
+            vault._write(replace(note, body=body), path=legacy_paths[note.path])
+
+        evidence = next(note for note in legacy if note.tag == "evidence")
+        old_path = legacy_paths[evidence.path]
         edited_path = legacy_root / f"{old_path}.md"
         original = edited_path.read_bytes()
         edited = original + b"\nPersonal annotation\n"
         edited_path.write_bytes(edited)
+        manual_path = legacy_root / "Claims/ALTERNATING AMBER DESK LIGHTS.md"
+        manual_path.write_text("Manual note", encoding="utf-8")
+        claim_path = legacy_root / "Claims/Alternating amber desk lights - 2.md"
+        legacy_files = {legacy_root / f"{path}.md" for path in legacy_paths.values()}
+        index_path = legacy_root / "Indexes/Knowledge.md"
 
-        assert vault.sync()[1] == [f"Preserved manually authored or edited note {old_path}.md."]
+        def vault_links():
+            return {
+                target
+                for path in legacy_root.rglob("*.md")
+                for target in wiki_target.findall(path.read_text(encoding="utf-8"))
+            }
+
+        updated, conflicts = vault.sync()
+        assert updated > 0
+        assert conflicts == [f"Preserved manually authored or edited note {old_path}.md."]
         assert edited_path.read_bytes() == edited
+        assert all(path.is_file() for path in legacy_files)
+        assert claim_path.is_file()
+        assert old_path in wiki_target.findall(index_path.read_text(encoding="utf-8"))
+        assert all((legacy_root / f"{target}.md").is_file() for target in vault_links())
+        assigned_files = set(legacy_root.rglob("*.md")) - legacy_files
 
         edited_path.write_bytes(original)
         assert vault.sync()[1] == []
-        assert not edited_path.exists()
-        assert len(list(legacy_root.rglob("*.md"))) == len(legacy)
+        assert all(not path.exists() for path in legacy_files - {index_path})
+        assert all(path.is_file() for path in assigned_files)
+        assert manual_path.read_text(encoding="utf-8") == "Manual note"
+        assert len(list(legacy_root.rglob("*.md"))) == len(legacy) + 1
+        links = vault_links()
+        assert old_path not in links
+        assert all((legacy_root / f"{target}.md").is_file() for target in links)
         assert vault.sync() == (0, [])
     finally:
         store.close()

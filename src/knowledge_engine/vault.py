@@ -8,7 +8,7 @@ import tempfile
 import unicodedata
 from collections import defaultdict
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
 from .config import EngineError
@@ -49,6 +49,14 @@ class Note:
     title: str
     body: str
     tag: str
+
+
+@dataclass(frozen=True)
+class _Placement:
+    note: Note
+    destination: str | None
+    legacy_paths: tuple[str, ...] = ()
+    conflict: str | None = None
 
 
 def text(value: object) -> str:
@@ -455,68 +463,84 @@ class Vault:
         occupied.add(candidate.casefold())
         return f"{folder}/{candidate}"
 
+    def _plan_placements(self, notes: list[Note]) -> list[_Placement]:
+        placements = []
+        folders = {}
+        reserved = defaultdict(set)
+        for note in notes:
+            folder, _, stem = note.path.rpartition("/")
+            reserved[folder].add(stem.casefold())
+        for note in notes:
+            try:
+                legacy = self._target(note.path)
+                if note.tag == "index":
+                    placements.append(_Placement(note, note.path))
+                    continue
+                if legacy.parent not in folders:
+                    occupied, existing = self._folder_notes(legacy.parent)
+                    occupied.update(reserved[note.path.rpartition("/")[0]])
+                    folders[legacy.parent] = occupied, existing
+                occupied, existing = folders[legacy.parent]
+                previous = existing.get(f"id: {json.dumps(note.path)}\n", [])
+                suffix = f" - {digest(note.path)[:12]}"
+                old_paths = [path for path in previous if path.endswith(suffix)]
+                if legacy.exists():
+                    old_paths.append(note.path)
+                current = next((path for path in previous if path not in old_paths), None)
+                edited = next(
+                    (
+                        path
+                        for path in old_paths
+                        if not self._owned(self._target(path).read_bytes(), note.path)
+                    ),
+                    None,
+                )
+                if edited is not None:
+                    placements.append(
+                        _Placement(
+                            note,
+                            current or edited,
+                            conflict=f"Preserved manually authored or edited note {edited}.md.",
+                        )
+                    )
+                    continue
+                placements.append(
+                    _Placement(note, current or self._destination(note, occupied), tuple(old_paths))
+                )
+            except EngineError as exc:
+                placements.append(_Placement(note, None, conflict=str(exc)))
+        return placements
+
     def sync(self) -> tuple[int, list[str]]:
         self.initialize()
         updated = 0
-        conflicts = []
         # Serialize export snapshots with stage commits from this database.
         with self.store.transaction():
-            notes = render(self.store)
-            destinations = {}
-            skipped = set()
-            legacy_notes = []
-            folders = {}
-            reserved = defaultdict(set)
-            for note in notes:
-                folder, _, stem = note.path.rpartition("/")
-                reserved[folder].add(stem.casefold())
-            for note in notes:
-                try:
-                    legacy = self._target(note.path)
-                    if note.tag == "index":
-                        destinations[note.path] = note.path
-                        continue
-                    if legacy.parent not in folders:
-                        folders[legacy.parent] = self._folder_notes(legacy.parent)
-                        folders[legacy.parent][0].update(reserved[note.path.rpartition("/")[0]])
-                    occupied, existing = folders[legacy.parent]
-                    previous = existing.get(f"id: {json.dumps(note.path)}\n", [])
-                    suffix = f" - {digest(note.path)[:12]}"
-                    old_paths = [path for path in previous if path.endswith(suffix)]
-                    if legacy.exists():
-                        old_paths.append(note.path)
-                    current_paths = [path for path in previous if path not in old_paths]
-                    for old in old_paths:
-                        if not self._owned(self._target(old).read_bytes(), note.path):
-                            destinations[note.path] = current_paths[0] if current_paths else old
-                            raise EngineError(
-                                f"Preserved manually authored or edited note {old}.md."
-                            )
-                    destination = (
-                        current_paths[0] if current_paths else self._destination(note, occupied)
-                    )
-                    destinations[note.path] = destination
-                    legacy_notes.extend((old, note.path) for old in old_paths)
-                except EngineError as exc:
-                    conflicts.append(str(exc))
-                    skipped.add(note.path)
-
-            for note in notes:
-                if note.path in skipped:
+            placements = self._plan_placements(render(self.store))
+            destinations = {
+                placement.note.path: placement.destination
+                for placement in placements
+                if placement.destination is not None
+            }
+            conflicts = [item.conflict for item in placements if item.conflict is not None]
+            for placement in placements:
+                if placement.conflict is not None:
                     continue
                 try:
+                    note = placement.note
                     body = WIKI_TARGET.sub(
                         lambda match: destinations.get(match[0], match[0]), note.body
                     )
-                    updated += self._write(
-                        Note(note.path, note.title, body, note.tag), path=destinations[note.path]
-                    )
+                    updated += self._write(replace(note, body=body), path=destinations[note.path])
                 except EngineError as exc:
                     conflicts.append(str(exc))
 
             if not conflicts:
-                for old, note_id in legacy_notes:
-                    legacy = self._target(old)
-                    if legacy.exists() and self._owned(legacy.read_bytes(), note_id):
-                        legacy.unlink()
+                for placement in placements:
+                    for path in placement.legacy_paths:
+                        legacy = self._target(path)
+                        if legacy.exists() and self._owned(
+                            legacy.read_bytes(), placement.note.path
+                        ):
+                            legacy.unlink()
         return updated, conflicts
