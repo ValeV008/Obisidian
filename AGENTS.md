@@ -38,6 +38,9 @@ Obsidian vault. SQLite is the machine-readable source of truth. Start with the
 
 ## Agent skills
 
+- At the start of a task, inspect the workspace and repository `.agents/skills/` directories for
+  a relevant skill. Read its `SKILL.md` before applying it. The runtime skill list may not include
+  every skill available in these directories; follow the local skill instructions when present.
 - Before you create, read or change an issue or PR, read `docs/agents/issue-tracker.md`.
 - Before you apply a triage label, read `docs/agents/triage-labels.md`.
 - Before you name a domain concept, read `docs/agents/domain.md`.
