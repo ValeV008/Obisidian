@@ -35,3 +35,9 @@ Obsidian vault. SQLite is the machine-readable source of truth. Start with the
   force-push to work around a rejected update.
 - Do not change cloud network settings or use GitHub blob APIs just to work around a sandbox proxy
   connection failure.
+
+## Agent skills
+
+- Before you create, read or change an issue or PR, read `docs/agents/issue-tracker.md`.
+- Before you apply a triage label, read `docs/agents/triage-labels.md`.
+- Before you name a domain concept, read `docs/agents/domain.md`.
