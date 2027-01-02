@@ -26,10 +26,12 @@ Obsidian vault. SQLite is the machine-readable source of truth. Start with the
 - Update the README, roadmap, methodology, data model, and architecture when behavior changes.
   Record significant decisions in `docs/decisions/`.
 
-## Installed agent skills
+## Git operations in Codex Cloud
 
-- When the user asks to configure this repository for Matt Pocock's workflows, read and follow
-  `.agents/skills/setup-matt-pocock-skills/SKILL.md`. If Codex's skill picker or autocomplete does
-  not list it, open that file directly; do not rely on a slash command.
-- For other tasks that match an installed skill, read its `.agents/skills/<skill-name>/SKILL.md`
-  and follow its instructions.
+- If a Git HTTPS operation fails because the sandbox cannot connect to its configured proxy, check
+  the cloud environment's network policy. When the policy allows the destination, retry the same
+  Git operation once outside the restricted sandbox using the approved escalation flow.
+- If the remote branch has advanced, fetch and rebase or otherwise reconcile before pushing. Never
+  force-push to work around a rejected update.
+- Do not change cloud network settings or use GitHub blob APIs just to work around a sandbox proxy
+  connection failure.
