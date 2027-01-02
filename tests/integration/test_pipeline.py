@@ -42,10 +42,10 @@ def cli(tmp_path: Path, *commands: str, demo: bool = True):
 def test_full_cli_demo_and_idempotent_export(tmp_path):
     result = cli(tmp_path, "process", str(SAMPLE))
     assert result.exit_code == 0, result.output
-    assert "Updated 11 generated notes" in result.output
+    assert "Updated 12 generated notes" in result.output
     vault = tmp_path / "vault"
     exported = {path: path.read_bytes() for path in vault.rglob("*.md")}
-    assert len(exported) == 11
+    assert len(exported) == 12
     assert vault / "Claims/Alternating amber desk lights.md" in exported
     assert all(not re.search(r" - [0-9a-f]{12}$", path.stem) for path in exported)
     links = []
@@ -90,7 +90,7 @@ def test_sync_recovers_links_and_legacy_files_after_an_edit_conflict(tmp_path, h
         legacy_paths = {}
         for note in legacy:
             path = note.path
-            if hashed_suffix and note.tag != "index":
+            if hashed_suffix and note.tag not in {"index", "annotation"}:
                 folder = path.rpartition("/")[0]
                 path = f"{folder}/Previous title - {digest(path)[:12]}"
             legacy_paths[note.path] = path
@@ -110,6 +110,9 @@ def test_sync_recovers_links_and_legacy_files_after_an_edit_conflict(tmp_path, h
         claim_path = legacy_root / "Claims/Alternating amber desk lights - 2.md"
         legacy_files = {legacy_root / f"{path}.md" for path in legacy_paths.values()}
         index_path = legacy_root / "Indexes/Knowledge.md"
+        annotation_path = next(
+            legacy_root / f"{note.path}.md" for note in legacy if note.tag == "annotation"
+        )
 
         def vault_links():
             return {
@@ -120,7 +123,12 @@ def test_sync_recovers_links_and_legacy_files_after_an_edit_conflict(tmp_path, h
 
         updated, conflicts = vault.sync()
         assert updated > 0
-        assert conflicts == [f"Preserved manually authored or edited note {old_path}.md."]
+        assert len(conflicts) == 1
+        assert conflicts[0].startswith(
+            f"Preserved manually authored or edited note {old_path}.md. "
+            "Updated projection preview: "
+        )
+        assert len(list(legacy_root.glob("ConflictPreviews/*-preview.md"))) == 1
         assert edited_path.read_bytes() == edited
         assert all(path.is_file() for path in legacy_files)
         assert claim_path.is_file()
@@ -130,10 +138,10 @@ def test_sync_recovers_links_and_legacy_files_after_an_edit_conflict(tmp_path, h
 
         edited_path.write_bytes(original)
         assert vault.sync()[1] == []
-        assert all(not path.exists() for path in legacy_files - {index_path})
+        assert all(not path.exists() for path in legacy_files - {index_path, annotation_path})
         assert all(path.is_file() for path in assigned_files)
         assert manual_path.read_text(encoding="utf-8") == "Manual note"
-        assert len(list(legacy_root.rglob("*.md"))) == len(legacy) + 1
+        assert len(list(legacy_root.rglob("*.md"))) == len(legacy) + 2
         links = vault_links()
         assert old_path not in links
         assert all((legacy_root / f"{target}.md").is_file() for target in links)

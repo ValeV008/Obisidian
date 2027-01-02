@@ -1,0 +1,15 @@
+1
+00:00:01,000 --> 00:00:02,000
+Dr Lee: The experiment
+
+2
+00:00:02,100 --> 00:00:03,000
+Dr Lee: measured several outcomes.
+
+3
+01:59:58,000 --> 01:59:59,000
+Dr Lee: At the end, alternating amber desk lights improves symbol sorting accuracy in adults.
+
+4
+01:59:59,100 --> 02:00:00,000
+Pat: That concludes the episode.

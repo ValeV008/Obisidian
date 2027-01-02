@@ -1,13 +1,14 @@
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 from pydantic import ValidationError
 
-from knowledge_engine.ingestion import LocalTranscripts
-from knowledge_engine.models import ClaimDraft, Publication
+from knowledge_engine.ingestion import LocalTranscripts, PodcastRSS
+from knowledge_engine.models import Appraisal, ClaimDraft, Publication, Verdict
 from knowledge_engine.providers.demo import INTERVENTION, DemoLiterature, DemoReasoner
-from knowledge_engine.workflow import fingerprint
+from knowledge_engine.workflow import fingerprint, infer_verdict
 
 
 def test_exact_provenance_and_source_metadata(tmp_path: Path):
@@ -40,8 +41,13 @@ def test_srt_preserves_timestamps_multiline_and_offsets(tmp_path: Path):
     assert clips[0].speaker == "Alex"
     assert clips[0].timestamp == "00:00:01,000"
     assert clips[0].end_timestamp == "00:00:03,000"
-    assert clips[0].text == "Alex: statement\r\ncontinued"
-    assert source.transcript[clips[1].start_offset :].startswith(clips[1].text)
+    assert clips[0].text == "Alex: statement\ncontinued"
+    second_owned = next(span for span in clips[1].source_map if span.owned)
+    assert second_owned.timestamp == "00:00:04,000"
+    assert (
+        source.transcript[second_owned.source_start : second_owned.source_end] == "Second statement"
+    )
+    assert any(not span.owned for span in clips[1].source_map)
 
 
 def test_invalid_transcript_input(tmp_path: Path):
@@ -51,6 +57,69 @@ def test_invalid_transcript_input(tmp_path: Path):
         LocalTranscripts(100).read(path)
     with pytest.raises(ValueError, match="exceeds"):
         LocalTranscripts(3).read(path)
+
+
+def test_srt_context_maps_split_sentence_and_overlapping_owner(tmp_path: Path):
+    path = tmp_path / "context.srt"
+    path.write_text(
+        "1\n00:00:01,000 --> 00:00:02,000\nAlex: The reported\n\n"
+        "2\n00:00:02,100 --> 00:00:03,000\nAlex: outcome improved.\n\n"
+        "3\n00:00:04,000 --> 00:00:05,000\nPat: A separate finding.\n",
+        encoding="utf-8",
+    )
+    source, windows = LocalTranscripts(1000).read(path)
+    assert len(windows) == 2
+    assert "The reported\nAlex: outcome improved." in windows[0].text
+    assert [span.timestamp for span in windows[0].source_map] == ["00:00:01,000", "00:00:02,100"]
+    assert windows[0].timestamp == "00:00:01,000"
+    assert windows[0].end_timestamp == "00:00:03,000"
+    assert windows[1].speaker == "Pat"
+    assert any(not span.owned for span in windows[1].source_map)
+    for window in windows:
+        for span in window.source_map:
+            assert source.transcript[span.source_start : span.source_end].replace("\n", " ") == (
+                window.text[span.analysis_start : span.analysis_end].replace("\n", " ")
+            )
+
+
+def test_population_mismatch_cannot_determine_claim_verdict():
+    claim = ClaimDraft.model_validate_json(
+        json.dumps(DemoReasoner._extract(INTERVENTION)["claims"][0])
+    )
+    appraisal = Appraisal.model_validate(
+        DemoReasoner._appraise(DemoLiterature().publications[0].abstract)
+    )
+    indirect = appraisal.model_copy(update={"population": "mice"})
+    assert infer_verdict(True, {"mouse": indirect}, claim=claim) == Verdict.UNVERIFIED
+    assert infer_verdict(True, {"human": appraisal}, claim=claim) == Verdict.SUPPORTED
+
+
+def test_podcast_rss_reads_canonical_metadata_and_published_transcript():
+    feed = b"""<rss><channel><item><guid>urn:episode:42</guid>
+      <title>Episode 42</title><link>https://example.test/episodes/42</link>
+      <pubDate>Tue, 02 Jan 2024 12:00:00 GMT</pubDate><itunes:author
+      xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">Ada Host</itunes:author>
+      <podcast:transcript xmlns:podcast="https://podcastindex.org/namespace/1.0"
+      url="https://example.test/episodes/42.vtt" type="text/vtt" /></item></channel></rss>"""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/feed.xml":
+            return httpx.Response(
+                200, content=feed, headers={"content-type": "application/rss+xml"}
+            )
+        return httpx.Response(200, content=b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nA claim.\n")
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        adapter = PodcastRSS(client, 1000)
+        episode = adapter.episode(
+            "https://example.test/feed.xml", "https://example.test/episodes/42"
+        )
+        transcript, suffix = adapter.fetch_transcript(episode)
+    assert episode.canonical_id == "podcast:urn:episode:42"
+    assert episode.author == "Ada Host"
+    assert episode.published.isoformat() == "2024-01-02"
+    assert suffix == ".vtt"
+    assert transcript.startswith(b"WEBVTT")
 
 
 @pytest.mark.parametrize("pmid", ["0", "0123", "12/3", "123\n", "abc", 123])

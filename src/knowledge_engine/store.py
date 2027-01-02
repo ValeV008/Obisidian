@@ -9,11 +9,11 @@ from typing import Literal
 from uuid import uuid4
 
 from .config import EngineError
-from .models import Evaluation, Extraction, Mode, Segment, Source, now
+from .models import Evaluation, Extraction, Mode, Segment, Source, digest, now
 
 Stage = Literal["extract", "research", "evaluate"]
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 5
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS profile (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -133,6 +133,101 @@ CREATE TABLE extraction_checkpoints (
 )
 """
 
+MIGRATION_003_RESUMABLE_RESEARCH = """
+ALTER TABLE extraction_checkpoints ADD COLUMN input_identity TEXT NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS research_query_checkpoints (
+    claim_id TEXT NOT NULL REFERENCES claims(id),
+    query_identity TEXT NOT NULL,
+    intent TEXT NOT NULL,
+    query TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    completed_at TEXT NOT NULL,
+    implementation TEXT NOT NULL,
+    PRIMARY KEY (claim_id, query_identity)
+);
+CREATE TABLE IF NOT EXISTS appraisal_checkpoints (
+    claim_id TEXT NOT NULL REFERENCES claims(id),
+    publication_id TEXT NOT NULL,
+    publication_identity TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    completed_at TEXT NOT NULL,
+    implementation TEXT NOT NULL,
+    PRIMARY KEY (claim_id, publication_id)
+);
+"""
+
+MIGRATION_004_RESEARCH_ROUNDS = """
+CREATE TABLE IF NOT EXISTS research_rounds (
+    id TEXT PRIMARY KEY,
+    claim_id TEXT NOT NULL REFERENCES claims(id),
+    ordinal INTEGER NOT NULL,
+    claim_snapshot TEXT NOT NULL,
+    question TEXT,
+    provider TEXT NOT NULL,
+    reasoner TEXT NOT NULL,
+    searched_at TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending','complete','failed')),
+    UNIQUE(claim_id,ordinal)
+);
+CREATE TABLE IF NOT EXISTS research_round_queries (
+    run_id TEXT NOT NULL REFERENCES research_rounds(id),
+    ordinal INTEGER NOT NULL,
+    intent TEXT NOT NULL,
+    query TEXT NOT NULL,
+    completed_at TEXT,
+    PRIMARY KEY(run_id,ordinal)
+);
+CREATE TABLE IF NOT EXISTS research_round_hits (
+    run_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    rank INTEGER NOT NULL,
+    publication_id TEXT NOT NULL REFERENCES publications(id),
+    payload TEXT NOT NULL,
+    PRIMARY KEY(run_id,ordinal,rank),
+    FOREIGN KEY(run_id,ordinal) REFERENCES research_round_queries(run_id,ordinal)
+);
+CREATE TABLE IF NOT EXISTS research_round_appraisals (
+    run_id TEXT NOT NULL REFERENCES research_rounds(id),
+    publication_id TEXT NOT NULL,
+    publication TEXT NOT NULL,
+    appraisal TEXT,
+    exclusion TEXT,
+    PRIMARY KEY(run_id,publication_id),
+    CHECK((appraisal IS NULL) != (exclusion IS NULL))
+);
+ALTER TABLE evaluations ADD COLUMN research_run_id TEXT REFERENCES research_rounds(id);
+INSERT OR IGNORE INTO research_rounds
+SELECT 'legacy-' || r.claim_id,r.claim_id,1,c.payload,r.question,r.provider,
+       r.reasoner,r.searched_at,
+       'complete'
+FROM research_runs r JOIN claims c ON c.id=r.claim_id;
+INSERT OR IGNORE INTO research_round_queries
+SELECT 'legacy-' || claim_id,ordinal,intent,query,(
+    SELECT searched_at FROM research_runs r WHERE r.claim_id=q.claim_id
+)
+FROM research_queries q;
+INSERT OR IGNORE INTO research_round_hits
+SELECT 'legacy-' || claim_id,ordinal,rank,publication_id,payload FROM search_hits;
+UPDATE evaluations SET research_run_id='legacy-' || claim_id
+WHERE EXISTS (SELECT 1 FROM research_runs r WHERE r.claim_id=evaluations.claim_id);
+INSERT OR IGNORE INTO research_round_appraisals(
+    run_id,publication_id,publication,appraisal,exclusion
+)
+SELECT 'legacy-' || e.claim_id,ev.publication_id,ev.publication,ev.appraisal,ev.exclusion
+FROM evaluations e JOIN evidence ev USING(claim_id,version)
+WHERE e.version=(SELECT max(x.version) FROM evaluations x WHERE x.claim_id=e.claim_id);
+"""
+
+MIGRATION_005_PROVIDER_USAGE = """
+CREATE TABLE IF NOT EXISTS provider_usage (
+    id INTEGER PRIMARY KEY,
+    recorded_at TEXT NOT NULL,
+    request_attempts INTEGER NOT NULL,
+    reserved_output_tokens INTEGER NOT NULL,
+    reported_output_tokens INTEGER NOT NULL
+)
+"""
+
 
 class Store:
     def __init__(self, path: Path, mode: Mode):
@@ -153,7 +248,39 @@ class Store:
                     raise EngineError("Database belongs to the other profile. Use a separate path.")
                 if version == 1:
                     self.db.execute(MIGRATION_002_EXTRACTION_CHECKPOINTS)
-                    self.db.execute("PRAGMA user_version = 2")
+                    version = 2
+                if version == 2:
+                    columns = {
+                        row["name"]
+                        for row in self.db.execute("PRAGMA table_info(extraction_checkpoints)")
+                    }
+                    if "input_identity" not in columns:
+                        self.db.execute(
+                            "ALTER TABLE extraction_checkpoints ADD COLUMN "
+                            "input_identity TEXT NOT NULL DEFAULT ''"
+                        )
+                    for statement in MIGRATION_003_RESUMABLE_RESEARCH.split(";"):
+                        if statement.strip() and not statement.lstrip().startswith("ALTER TABLE"):
+                            self.db.execute(statement)
+                    version = 3
+                if version == 3:
+                    for statement in MIGRATION_004_RESEARCH_ROUNDS.split(";"):
+                        normalized = statement.strip()
+                        if not normalized:
+                            continue
+                        if normalized.startswith("ALTER TABLE evaluations"):
+                            columns = {
+                                row["name"]
+                                for row in self.db.execute("PRAGMA table_info(evaluations)")
+                            }
+                            if "research_run_id" in columns:
+                                continue
+                        self.db.execute(normalized)
+                    self.db.execute("PRAGMA user_version = 4")
+                    version = 4
+                if version == 4:
+                    self.db.execute(MIGRATION_005_PROVIDER_USAGE)
+                    self.db.execute("PRAGMA user_version = 5")
             self.db.execute("PRAGMA journal_mode = WAL")
         except BaseException:
             self.close()
@@ -170,12 +297,28 @@ class Store:
                 if statement.strip():
                     self.db.execute(statement)
             return 1
-        if version not in {1, SCHEMA_VERSION}:
+        if version not in {1, 2, 3, SCHEMA_VERSION}:
             raise EngineError(f"Unsupported knowledge engine schema version {version}.")
         return version
 
     def close(self) -> None:
         self.db.close()
+
+    def record_provider_usage(
+        self, request_attempts: int, reserved_output_tokens: int, reported_output_tokens: int
+    ) -> None:
+        if request_attempts == 0 and reserved_output_tokens == 0 and reported_output_tokens == 0:
+            return
+        with self.transaction():
+            self.db.execute(
+                "INSERT INTO provider_usage VALUES (NULL, ?, ?, ?, ?)",
+                (
+                    now().isoformat(),
+                    request_attempts,
+                    reserved_output_tokens,
+                    reported_output_tokens,
+                ),
+            )
 
     @contextmanager
     def transaction(self, *, write: bool = True) -> Iterator[None]:
@@ -189,23 +332,92 @@ class Store:
 
     def ingest(self, source: Source, segments: list[Segment]) -> None:
         with self.transaction():
-            self.db.execute(
-                "INSERT OR IGNORE INTO sources VALUES (?, ?)", (source.id, source.model_dump_json())
-            )
+            existing = self.db.execute(
+                "SELECT payload FROM sources WHERE id=?", (source.id,)
+            ).fetchone()
+            if existing:
+                previous = Source.model_validate_json(existing["payload"])
+                if previous.transcript and previous.transcript != source.transcript:
+                    raise EngineError(
+                        "This episode already has a different transcript. "
+                        "Choose a new source identity."
+                    )
+                if not previous.transcript and source.transcript:
+                    self.db.execute(
+                        "UPDATE sources SET payload=? WHERE id=?",
+                        (source.model_dump_json(), source.id),
+                    )
+                elif source.speaker_disclosures:
+                    merged = {item.model_dump_json(): item for item in previous.speaker_disclosures}
+                    merged.update(
+                        {item.model_dump_json(): item for item in source.speaker_disclosures}
+                    )
+                    updated = source.model_copy(
+                        update={
+                            "ingested_at": previous.ingested_at,
+                            "speaker_disclosures": list(merged.values()),
+                        }
+                    )
+                    if updated.model_dump_json() != existing["payload"]:
+                        self.db.execute(
+                            "UPDATE sources SET payload=? WHERE id=?",
+                            (updated.model_dump_json(), source.id),
+                        )
+            else:
+                self.db.execute(
+                    "INSERT INTO sources VALUES (?, ?)", (source.id, source.model_dump_json())
+                )
             self.db.executemany(
                 "INSERT OR IGNORE INTO segments VALUES (?, ?, ?)",
                 ((source.id, segment.index, segment.model_dump_json()) for segment in segments),
             )
             self.enqueue("extract", source.id)
 
+    def ingest_metadata(self, source: Source) -> None:
+        if source.transcript:
+            raise EngineError("Metadata-only ingestion requires an empty transcript.")
+        with self.transaction():
+            existing = self.db.execute(
+                "SELECT payload FROM sources WHERE id=?", (source.id,)
+            ).fetchone()
+            if existing:
+                previous = Source.model_validate_json(existing["payload"])
+                if source.speaker_disclosures:
+                    merged = {item.model_dump_json(): item for item in previous.speaker_disclosures}
+                    merged.update(
+                        {item.model_dump_json(): item for item in source.speaker_disclosures}
+                    )
+                    updated = source.model_copy(
+                        update={
+                            "ingested_at": previous.ingested_at,
+                            "speaker_disclosures": list(merged.values()),
+                        }
+                    )
+                    if updated.model_dump_json() != existing["payload"]:
+                        self.db.execute(
+                            "UPDATE sources SET payload=? WHERE id=?",
+                            (updated.model_dump_json(), source.id),
+                        )
+                return
+            self.db.execute(
+                "INSERT INTO sources VALUES (?, ?)", (source.id, source.model_dump_json())
+            )
+
     def enqueue(self, stage: Stage, item_id: str) -> None:
         self.db.execute("INSERT OR IGNORE INTO jobs VALUES (?, ?, 'pending')", (stage, item_id))
 
     def pending(self, stage: Stage) -> list[str]:
+        round_filter = (
+            " AND NOT EXISTS (SELECT 1 FROM research_rounds r WHERE r.id=jobs.item_id)"
+            if stage in {"research", "evaluate"}
+            else ""
+        )
         return [
             row["item_id"]
             for row in self.db.execute(
-                "SELECT item_id FROM jobs WHERE stage=? AND state!='complete' ORDER BY item_id",
+                "SELECT item_id FROM jobs WHERE stage=? AND state!='complete'"
+                + round_filter
+                + " ORDER BY item_id",
                 (stage,),
             )
         ]
@@ -219,6 +431,18 @@ class Store:
             action()
             self.record_attempt(stage, item_id, None, implementation)
 
+    def run_resumable(
+        self, stage: Stage, item_id: str, action: Callable[[], None], implementation: str
+    ) -> None:
+        """Run provider work outside a wrapping transaction so checkpoints can commit."""
+        with self._record_failures(stage, item_id, implementation):
+            if not self._job_unfinished(stage, item_id):
+                return
+            action()
+            with self.transaction():
+                if self._job_unfinished(stage, item_id):
+                    self.record_attempt(stage, item_id, None, implementation)
+
     def run_extraction(
         self,
         source_id: str,
@@ -229,6 +453,26 @@ class Store:
         with self._record_failures("extract", source_id, implementation):
             if not self._job_unfinished("extract", source_id):
                 return
+            with self.transaction():
+                rows = self.db.execute(
+                    "SELECT s.ordinal,s.payload,c.input_identity FROM segments s "
+                    "JOIN extraction_checkpoints c USING(source_id,ordinal) "
+                    "WHERE s.source_id=?",
+                    (source_id,),
+                ).fetchall()
+                for row in rows:
+                    identity = digest(row["payload"])
+                    if not row["input_identity"]:
+                        self.db.execute(
+                            "UPDATE extraction_checkpoints SET input_identity=? "
+                            "WHERE source_id=? AND ordinal=?",
+                            (identity, source_id, row["ordinal"]),
+                        )
+                    elif row["input_identity"] != identity:
+                        self.db.execute(
+                            "DELETE FROM extraction_checkpoints WHERE source_id=? AND ordinal=?",
+                            (source_id, row["ordinal"]),
+                        )
             missing = self.db.execute(
                 """SELECT s.ordinal FROM segments s
                    LEFT JOIN extraction_checkpoints c USING (source_id, ordinal)
@@ -278,8 +522,17 @@ class Store:
             return
         result = extract_segment(Segment.model_validate_json(row["payload"]))
         self.db.execute(
-            "INSERT INTO extraction_checkpoints VALUES (?, ?, ?, ?, ?)",
-            (source_id, ordinal, result.model_dump_json(), now().isoformat(), implementation),
+            "INSERT INTO extraction_checkpoints "
+            "(source_id,ordinal,payload,completed_at,implementation,input_identity) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                source_id,
+                ordinal,
+                result.model_dump_json(),
+                now().isoformat(),
+                implementation,
+                digest(row["payload"]),
+            ),
         )
 
     def _job_unfinished(self, stage: Stage, item_id: str) -> bool:
@@ -338,11 +591,13 @@ class Store:
             raise EngineError(f"Unknown claim ID {claim_id}.")
         evaluations = []
         for evaluation in self.db.execute(
-            "SELECT version, payload, reasoner FROM evaluations WHERE claim_id=? ORDER BY version",
+            "SELECT version, payload, reasoner, research_run_id FROM evaluations "
+            "WHERE claim_id=? ORDER BY version",
             (claim_id,),
         ):
             entry = json.loads(evaluation["payload"])
             entry["reasoner"] = evaluation["reasoner"]
+            entry["research_run_id"] = evaluation["research_run_id"]
             entry["evidence"] = [
                 {
                     "publication": json.loads(item["publication"]),
@@ -356,40 +611,87 @@ class Store:
                 )
             ]
             evaluations.append(entry)
-        run = self.db.execute(
-            "SELECT * FROM research_runs WHERE claim_id=?", (claim_id,)
-        ).fetchone()
-        queries = [
-            dict(item)
-            for item in self.db.execute(
-                """SELECT q.ordinal, q.intent, q.query, count(h.rank) AS hits
-                   FROM research_queries q LEFT JOIN search_hits h USING (claim_id, ordinal)
-                   WHERE q.claim_id=? GROUP BY q.ordinal ORDER BY q.ordinal""",
-                (claim_id,),
+        runs = self.db.execute(
+            "SELECT * FROM research_rounds WHERE claim_id=? ORDER BY ordinal", (claim_id,)
+        ).fetchall()
+        round_details = []
+        for research_run in runs:
+            round_details.append(
+                {
+                    **dict(research_run),
+                    "queries": [
+                        dict(item)
+                        for item in self.db.execute(
+                            """SELECT q.ordinal,q.intent,q.query,count(h.rank) AS hits,
+                              q.completed_at IS NOT NULL AS complete
+                       FROM research_round_queries q LEFT JOIN research_round_hits h
+                         ON h.run_id=q.run_id AND h.ordinal=q.ordinal
+                       WHERE q.run_id=? GROUP BY q.ordinal ORDER BY q.ordinal""",
+                            (research_run["id"],),
+                        )
+                    ],
+                }
             )
-        ]
-        return {
-            "profile": self.mode.value,
-            "id": claim_id,
-            "claim": json.loads(row["payload"]),
-            "occurrences": [
+        latest_run = round_details[-1] if round_details else None
+        occurrence_details = []
+        for occurrence in self.db.execute(
+            """SELECT o.source_id,o.ordinal,o.payload,s.payload AS segment_payload
+               FROM occurrences o JOIN segments s USING(source_id,ordinal)
+               WHERE o.claim_id=? ORDER BY o.source_id,o.ordinal,o.id""",
+            (claim_id,),
+        ):
+            segment = json.loads(occurrence["segment_payload"])
+            draft = json.loads(occurrence["payload"])
+            excerpt = draft["excerpt"]
+            position = segment["text"].find(excerpt)
+            source_map = segment.get("source_map", [])
+            if source_map:
+                while position >= 0:
+                    end = position + len(excerpt)
+                    if any(
+                        cue["owned"]
+                        and cue["analysis_start"] < end
+                        and cue["analysis_end"] > position
+                        for cue in source_map
+                    ):
+                        break
+                    position = segment["text"].find(excerpt, position + 1)
+            excerpt_spans = []
+            if position >= 0:
+                excerpt_end = position + len(excerpt)
+                for cue in source_map:
+                    left = max(position, cue["analysis_start"])
+                    right = min(excerpt_end, cue["analysis_end"])
+                    if left < right:
+                        excerpt_spans.append(
+                            {
+                                "start_offset": cue["source_start"] + left - cue["analysis_start"],
+                                "end_offset": cue["source_start"] + right - cue["analysis_start"],
+                                "timestamp": cue["timestamp"],
+                                "end_timestamp": cue["end_timestamp"],
+                                "speaker": cue["speaker"],
+                                "owned": cue["owned"],
+                            }
+                        )
+            occurrence_details.append(
                 {
                     "source_id": occurrence["source_id"],
                     "segment": occurrence["ordinal"],
                     "provenance": {
                         key: value
-                        for key, value in json.loads(occurrence["segment_payload"]).items()
-                        if key in {"start_offset", "timestamp", "end_timestamp", "speaker"}
-                    },
-                    **json.loads(occurrence["payload"]),
+                        for key, value in segment.items()
+                        if key
+                        in {"start_offset", "timestamp", "end_timestamp", "speaker", "source_map"}
+                    }
+                    | {"excerpt_spans": excerpt_spans},
+                    **draft,
                 }
-                for occurrence in self.db.execute(
-                    """SELECT o.source_id,o.ordinal,o.payload,s.payload AS segment_payload
-                       FROM occurrences o JOIN segments s USING (source_id, ordinal)
-                       WHERE o.claim_id=? ORDER BY o.source_id,o.ordinal,o.id""",
-                    (claim_id,),
-                )
-            ],
-            "research": {**dict(run), "queries": queries} if run else None,
+            )
+        return {
+            "profile": self.mode.value,
+            "id": claim_id,
+            "claim": json.loads(row["payload"]),
+            "occurrences": occurrence_details,
+            "research": {**latest_run, "runs": round_details} if latest_run else None,
             "evaluations": evaluations,
         }

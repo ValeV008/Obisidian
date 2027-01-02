@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date, timedelta
@@ -13,8 +14,8 @@ import typer
 from pydantic import ValidationError
 
 from .config import Budget, EngineError, Settings
-from .ingestion import LocalTranscripts
-from .models import Evaluation, Mode, now
+from .ingestion import LocalTranscripts, PodcastRSS
+from .models import Evaluation, Mode, Source, SpeakerDisclosure, digest, now
 from .providers.demo import DemoLiterature, DemoReasoner
 from .providers.europe_pmc import EuropePMC
 from .providers.http import JsonHTTP
@@ -66,8 +67,16 @@ def pipeline(settings: Settings, store: Store) -> Iterator[Workflow]:
         yield Workflow(store, DemoReasoner(), DemoLiterature(), settings)
         return
     with httpx.Client(timeout=settings.timeout, follow_redirects=False) as client:
-        http = JsonHTTP(client, settings, Budget(settings))
-        yield Workflow(store, OpenAI(http, settings), EuropePMC(http), settings)
+        budget = Budget(settings)
+        http = JsonHTTP(client, settings, budget)
+        try:
+            yield Workflow(store, OpenAI(http, settings), EuropePMC(http), settings)
+        finally:
+            store.record_provider_usage(
+                budget.requests_used,
+                budget.reserved_output_tokens,
+                budget.reported_output_tokens,
+            )
 
 
 def _ingest(
@@ -121,6 +130,102 @@ def ingest(
     """Store a transcript and enqueue claim extraction."""
     with session(ctx) as (settings, store):
         typer.echo(_ingest(settings, store, path, title, author, url, published))
+
+
+@app.command("podcast-import")
+def podcast_import(
+    ctx: typer.Context,
+    feed_url: str,
+    episode_url: Annotated[
+        str | None, typer.Option(help="Episode link or GUID in the feed.")
+    ] = None,
+    transcript: Annotated[Path | None, typer.Option(help="Use a local transcript file.")] = None,
+    speaker: Annotated[
+        str | None, typer.Option(help="Speaker named in a documented disclosure.")
+    ] = None,
+    speaker_disclosure: Annotated[
+        str | None, typer.Option(help="Documented speaker disclosure text.")
+    ] = None,
+    disclosure_timestamp: Annotated[
+        str | None, typer.Option(help="Timestamp for the disclosure.")
+    ] = None,
+) -> None:
+    """Import an RSS episode and its published or supplied transcript."""
+    with session(ctx) as (settings, store):
+        try:
+            with httpx.Client(timeout=settings.timeout, follow_redirects=False) as client:
+                adapter = PodcastRSS(client, settings.max_source_bytes)
+                episode = adapter.episode(feed_url, episode_url)
+                if transcript is not None:
+                    source, segments = LocalTranscripts(settings.max_source_bytes).read(
+                        transcript,
+                        title=episode.title,
+                        author=episode.author,
+                        url=episode.url,
+                        published=episode.published,
+                        canonical_id=episode.canonical_id,
+                        locator=episode.url,
+                        transcript_origin=transcript.resolve().as_uri(),
+                    )
+                elif episode.transcript_url:
+                    payload, suffix = adapter.fetch_transcript(episode)
+                    with tempfile.TemporaryDirectory(prefix="knowledge-podcast-") as temporary:
+                        path = Path(temporary) / f"transcript{suffix}"
+                        path.write_bytes(payload)
+                        source, segments = LocalTranscripts(settings.max_source_bytes).read(
+                            path,
+                            title=episode.title,
+                            author=episode.author,
+                            url=episode.url,
+                            published=episode.published,
+                            canonical_id=episode.canonical_id,
+                            locator=episode.url,
+                            transcript_origin=episode.transcript_url,
+                        )
+                else:
+                    source = Source(
+                        id=digest(episode.canonical_id)[:32],
+                        locator=episode.url,
+                        title=episode.title,
+                        canonical_id=episode.canonical_id,
+                        url=episode.url,
+                        author=episode.author,
+                        published=episode.published,
+                        transcript_origin=None,
+                        transcript="",
+                        ingested_at=now(),
+                    )
+                    segments = []
+                if speaker_disclosure:
+                    if not speaker:
+                        raise ValueError("A speaker name is required with --speaker-disclosure")
+                    disclosure = SpeakerDisclosure(
+                        speaker=speaker,
+                        disclosure=speaker_disclosure,
+                        source_url=episode.url,
+                        timestamp=disclosure_timestamp,
+                    )
+                    source = source.model_copy(update={"speaker_disclosures": [disclosure]})
+        except (httpx.HTTPError, ValueError) as exc:
+            raise typer.BadParameter(f"Podcast import failed: {type(exc).__name__}.") from None
+        if segments:
+            store.ingest(source, segments)
+        else:
+            store.ingest_metadata(source)
+        _sync(settings, store)
+        emit(
+            {
+                "source_id": source.id,
+                "title": source.title,
+                "episode_url": source.url,
+                "published": source.published.isoformat() if source.published else None,
+                "transcript_origin": source.transcript_origin,
+                "transcript_attached": bool(source.transcript),
+                "next_step": "knowledge extract --pending"
+                if source.transcript
+                else "Attach a transcript with podcast-import --transcript PATH.",
+            }
+        )
 
 
 @app.command()
@@ -194,6 +299,58 @@ def status(ctx: typer.Context) -> None:
                         "SELECT stage,state,count(*) AS total FROM jobs GROUP BY stage,state"
                     )
                 ],
+                "pending_work": {
+                    stage: db.execute(
+                        "SELECT count(*) FROM jobs WHERE stage=? AND state!='complete'", (stage,)
+                    ).fetchone()[0]
+                    for stage in ("extract", "research", "evaluate")
+                },
+                "budget_exhausted_jobs": [
+                    dict(row)
+                    for row in db.execute(
+                        "SELECT stage,item_id,finished_at,error FROM attempts "
+                        "WHERE error LIKE '%request limit%' OR error LIKE '%token limit%' "
+                        "ORDER BY id DESC"
+                    )
+                ],
+                "search_coverage": {
+                    "queries": db.execute("SELECT count(*) FROM research_round_queries").fetchone()[
+                        0
+                    ],
+                    "queries_with_no_results": db.execute(
+                        "SELECT count(*) FROM research_round_queries q "
+                        "WHERE q.completed_at IS NOT NULL AND NOT EXISTS "
+                        "(SELECT 1 FROM research_round_hits h WHERE h.run_id=q.run_id "
+                        "AND h.ordinal=q.ordinal)"
+                    ).fetchone()[0],
+                    "bounded_provider": "Europe PMC configured result limit per query",
+                },
+                "research_rounds": [
+                    dict(row)
+                    for row in db.execute(
+                        "SELECT claim_id,ordinal,state,provider,searched_at FROM research_rounds "
+                        "ORDER BY claim_id,ordinal"
+                    )
+                ],
+                "provider_usage": {
+                    "invocations": db.execute("SELECT count(*) FROM provider_usage").fetchone()[0],
+                    "request_attempts": db.execute(
+                        "SELECT COALESCE(sum(request_attempts),0) FROM provider_usage"
+                    ).fetchone()[0],
+                    "reserved_output_tokens": db.execute(
+                        "SELECT COALESCE(sum(reserved_output_tokens),0) FROM provider_usage"
+                    ).fetchone()[0],
+                    "reported_output_tokens": db.execute(
+                        "SELECT COALESCE(sum(reported_output_tokens),0) FROM provider_usage"
+                    ).fetchone()[0],
+                    "latest": [
+                        dict(row)
+                        for row in db.execute(
+                            "SELECT recorded_at,request_attempts,reserved_output_tokens,"
+                            "reported_output_tokens FROM provider_usage ORDER BY id DESC LIMIT 10"
+                        )
+                    ],
+                },
                 "recent_failures": [
                     dict(row)
                     for row in db.execute(
@@ -232,6 +389,9 @@ def show_claim(ctx: typer.Context, claim_id: str) -> None:
 @app.command()
 def review(
     ctx: typer.Context,
+    refresh: Annotated[
+        str | None, typer.Option(help="Refresh one claim in a new resumable research round.")
+    ] = None,
     outdated: Annotated[
         bool, typer.Option(help="Include only assessments older than --days.")
     ] = False,
@@ -239,24 +399,90 @@ def review(
 ) -> None:
     """List human-review tasks and optionally filter by assessment age."""
     with session(ctx) as (settings, store):
+        if refresh:
+            previous = store.latest_evaluation(refresh)
+            with pipeline(settings, store) as workflow:
+                current = workflow.refresh(refresh)
+            _sync(settings, store)
+            old_ids = set(previous.assessed_publications) if previous else set()
+            new_ids = set(current.assessed_publications)
+            emit(
+                {
+                    "profile": settings.mode.value,
+                    "claim_id": refresh,
+                    "previous": previous.model_dump(mode="json") if previous else None,
+                    "latest": current.model_dump(mode="json"),
+                    "changes": {
+                        "verdict": [previous.verdict.value, current.verdict.value]
+                        if previous and previous.verdict != current.verdict
+                        else None,
+                        "certainty": [previous.certainty.value, current.certainty.value]
+                        if previous and previous.certainty != current.certainty
+                        else None,
+                        "new_evidence": sorted(new_ids - old_ids),
+                        "no_longer_assessed": sorted(old_ids - new_ids),
+                    },
+                }
+            )
+            return
         cutoff = now() - timedelta(days=days)
         rows = store.db.execute(
             "SELECT e.payload FROM review_tasks t JOIN evaluations e USING (claim_id,version) "
             "WHERE t.state='open' ORDER BY claim_id,version"
         )
         tasks = [Evaluation.model_validate_json(row["payload"]) for row in rows]
+        review_rows = []
+        for item in tasks:
+            if outdated and item.assessed_at >= cutoff:
+                continue
+            previous_papers = {
+                row["publication_id"]: json.loads(row["publication"])
+                for row in store.db.execute(
+                    "SELECT publication_id,publication FROM evidence "
+                    "WHERE claim_id=? AND version=?",
+                    (item.claim_id, item.version),
+                )
+            }
+            latest_round = store.db.execute(
+                "SELECT id FROM research_rounds WHERE claim_id=? ORDER BY ordinal DESC LIMIT 1",
+                (item.claim_id,),
+            ).fetchone()
+            current_flags = set()
+            if latest_round:
+                current_flags = {
+                    (
+                        f"pmid-{publication['pmid']}"
+                        if publication["pmid"]
+                        else publication["fixture_id"]
+                    )
+                    for row in store.db.execute(
+                        "SELECT payload FROM research_round_hits WHERE run_id=?",
+                        (latest_round["id"],),
+                    )
+                    if (publication := json.loads(row["payload"]))["retracted"]
+                }
+            reasons = []
+            if item.assessed_at < cutoff:
+                reasons.append("assessment age")
+            if any(paper["retracted"] for paper in previous_papers.values()):
+                reasons.append("retraction-related evidence flag")
+            if any(
+                publication_id in current_flags and not paper["retracted"]
+                for publication_id, paper in previous_papers.items()
+            ):
+                reasons.append("new provider retraction flag since this assessment")
+            review_rows.append(
+                {
+                    "claim_id": item.claim_id,
+                    "version": item.version,
+                    "assessed_at": item.assessed_at.isoformat(),
+                    "verdict": item.verdict.value,
+                    "reasons": reasons,
+                }
+            )
         emit(
             {
                 "profile": settings.mode.value,
-                "tasks": [
-                    {
-                        "claim_id": item.claim_id,
-                        "version": item.version,
-                        "assessed_at": item.assessed_at.isoformat(),
-                        "verdict": item.verdict.value,
-                    }
-                    for item in tasks
-                    if not outdated or item.assessed_at < cutoff
-                ],
+                "tasks": review_rows,
             }
         )

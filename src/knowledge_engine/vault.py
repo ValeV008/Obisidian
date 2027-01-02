@@ -10,6 +10,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from .config import EngineError
 from .models import Mode, digest
@@ -69,6 +70,28 @@ def link(path: str, label: str) -> str:
     return f"[[{path}|{text(label)}]]"
 
 
+def episode_moment(url: str | None, timestamp: str | None) -> str:
+    label = text(timestamp) if timestamp else "time unavailable"
+    if not url or not timestamp:
+        return label
+    host = urlsplit(url).netloc.casefold().removeprefix("www.")
+    if host not in {"youtube.com", "m.youtube.com", "youtu.be"}:
+        return label
+    raw = timestamp.replace(",", ".")
+    try:
+        seconds = sum(
+            float(part) * 60 ** (len(raw.split(":")) - index - 1)
+            for index, part in enumerate(raw.split(":"))
+        )
+    except ValueError:
+        return label
+    parts = urlsplit(url)
+    query = [(key, value) for key, value in parse_qsl(parts.query) if key != "t"]
+    query.append(("t", f"{int(seconds)}s"))
+    target = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+    return f"[{label}](<{quote(target, safe=':/?&=.%#')}>)"
+
+
 def readable_stem(title: str, fallback: str) -> str:
     normalized = unicodedata.normalize("NFC", title)
     stem = " ".join(re.sub(r"[^\w -]+", " ", normalized).split())
@@ -110,6 +133,7 @@ def evidence_detail(entry: dict) -> str:
         "Intervention": appraisal["intervention"],
         "Comparator": appraisal["comparator"],
         "Outcomes": appraisal["outcomes"],
+        "Time horizon": appraisal.get("time_horizon"),
         "Effect size": appraisal["effect_size"],
         "Uncertainty": appraisal["uncertainty"],
         "Risk of bias": appraisal["risk_of_bias"],
@@ -212,7 +236,16 @@ def render(store: Store) -> list[Note]:
         latest = detail["evaluations"][-1] if detail["evaluations"] else None
         status = f"{latest['verdict']} · {latest['certainty']}" if latest else "Pending"
         body = f"**Verification** — {text(status)}\n\n"
-        for field in ("kind", "population", "conditions", "intervention", "dosage", "outcome"):
+        for field in (
+            "kind",
+            "population",
+            "conditions",
+            "intervention",
+            "dosage",
+            "comparator",
+            "outcome",
+            "time_horizon",
+        ):
             body += f"- **{field.replace('_', ' ').capitalize()}** — {text(draft[field])}\n"
         if latest:
             body += f"\n{text(latest['conclusion'])}\n"
@@ -256,7 +289,7 @@ def render(store: Store) -> list[Note]:
         )
 
     for key, source in sources.items():
-        path = f"Sources/Transcripts/{key}"
+        source_path = f"Sources/Transcripts/{key}"
         body = "".join(
             f"- **{label}** — {text(source[field])}\n"
             for label, field in (
@@ -264,14 +297,126 @@ def render(store: Store) -> list[Note]:
                 ("Original URL", "url"),
                 ("Author", "author"),
                 ("Publication date", "published"),
+                ("Transcript origin", "transcript_origin"),
                 ("Ingested", "ingested_at"),
             )
         )
-        body += listing("Claims", connections(path, "Claims/"))
+        episode_claim_count = sum(
+            any(occurrence["source_id"] == key for occurrence in detail["occurrences"])
+            for detail in claims.values()
+        )
+        body += (
+            f"\n## Overview\n\nThis episode note follows {episode_claim_count} extracted claim(s) "
+            "through provisional literature assessments and their source evidence.\n"
+        )
+        disclosures = [
+            " · ".join(
+                filter(
+                    None,
+                    (
+                        text(item["speaker"]),
+                        text(item["disclosure"]),
+                        text(item["timestamp"]) if item["timestamp"] else None,
+                        f"[{text(item['source_url'])}]({item['source_url']})"
+                        if item["source_url"]
+                        else None,
+                    ),
+                )
+            )
+            for item in source.get("speaker_disclosures", [])
+        ]
+        body += listing(
+            "Speaker disclosures",
+            disclosures or ["Unknown — no documented speaker disclosure is attached."],
+        )
+        body += f"\n**Annotation space** — {link(f'Annotations/{key}', 'Episode annotations')}\n"
+        body += "\n## Key claims\n\n"
+        source_claims = []
+        for claim_id, detail in claims.items():
+            for occurrence in detail["occurrences"]:
+                if occurrence["source_id"] != key:
+                    continue
+                span = occurrence["provenance"]
+                latest = detail["evaluations"][-1] if detail["evaluations"] else None
+                assessment = (
+                    f"{latest['verdict']} · {latest['certainty']} — {text(latest['conclusion'])}"
+                    if latest
+                    else (
+                        "Research complete; assessment pending"
+                        if detail["research"]
+                        else "Research and assessment pending"
+                    )
+                )
+                empty_searches = [
+                    query
+                    for query in (detail["research"] or {}).get("queries", [])
+                    if query["hits"] == 0
+                ]
+                if empty_searches:
+                    assessment += (
+                        f" Search coverage: {len(empty_searches)} bounded query(s) "
+                        "returned no records."
+                    )
+                assessment_link = (
+                    link(
+                        f"Reviews/{claim_id}-v{latest['version']}",
+                        f"Assessment v{latest['version']}",
+                    )
+                    if latest
+                    else ""
+                )
+                evidence_links = []
+                if latest:
+                    for publication_id in dict.fromkeys(
+                        latest["supporting"] + latest["contradicting"]
+                    ):
+                        path = f"Evidence/{publication_id}"
+                        if path in labels:
+                            evidence_links.append(link(path, labels[path]))
+                literal_spans = span.get("excerpt_spans", [])
+                moment = episode_moment(
+                    source.get("url"),
+                    literal_spans[0].get("timestamp") if literal_spans else span.get("timestamp"),
+                )
+                offsets = (
+                    f"source offsets {literal_spans[0]['start_offset']}–"
+                    f"{literal_spans[-1]['end_offset']}"
+                    if literal_spans
+                    else f"source offset {span.get('start_offset', 0)}"
+                )
+                source_claims.append(
+                    (
+                        span.get("start_offset", 0),
+                        (
+                            f"- **{moment}** — "
+                            f"{link(f'Claims/{claim_id}', detail['claim']['statement'])}"
+                            f" — {text(assessment)} {assessment_link}\n"
+                            + (
+                                f"  Evidence: {', '.join(evidence_links)}\n"
+                                if evidence_links
+                                else ""
+                            )
+                            + f"  Source moment ({text(offsets)}): {text(occurrence['excerpt'])}\n"
+                        ),
+                    )
+                )
+        body += "".join(item for _, item in sorted(source_claims))
         body += listing(
             "Transcript", (text(line) for line in source["transcript"].splitlines() if line.strip())
         )
-        notes.append(Note(path, labels[path], body, "source"))
+        if not source["transcript"]:
+            body += "\nNo transcript is attached yet. Run `knowledge podcast-import FEED_URL "
+            "--episode-url EPISODE_URL --transcript PATH` to attach a local transcript.\n"
+        notes.append(Note(source_path, labels[source_path], body, "source"))
+        notes.append(
+            Note(
+                f"Annotations/{key}",
+                f"Annotations · {source['title']}",
+                "Add episode notes, questions, and corrections below. This file is user-owned and "
+                "will be preserved byte-for-byte during generated view refreshes.\n",
+                "annotation",
+            )
+        )
 
     index = "".join(
         listing(
@@ -297,6 +442,7 @@ def _review_body(evaluation: dict, draft: dict, research: dict | None, claim_lin
         f"**Original claim** — {text(draft['original'])}\n\n"
         f"**Verdict** — {evaluation['verdict']}\n\n"
         f"**Certainty** — {evaluation['certainty']}\n\n"
+        f"**Decision policy** — {text(evaluation.get('decision_policy', 'legacy-presence-0'))}\n\n"
         f"**Assessed** — {text(evaluation['assessed_at'])}\n\n"
         f"**Appraisal service** — {text(evaluation['reasoner'])}\n\n"
         "**Human review required**\n\n"
@@ -306,6 +452,8 @@ def _review_body(evaluation: dict, draft: dict, research: dict | None, claim_lin
         body += f"\n**Research question** — {text(research['question'])}\n\n"
         body += f"**Literature provider** — {text(research['provider'])}\n"
         body += f"\n**Searched** — {text(research['searched_at'])}\n"
+        body += "**Retraction screening** — provider metadata flags from "
+        body += f"{text(research['provider'])}; checked at the search date above.\n"
         body += listing(
             "Search queries",
             (
@@ -411,6 +559,8 @@ class Vault:
         updated = f"{header}{digest(body)}\n{body}".encode()
         if target.exists():
             current = target.read_bytes()
+            if note.tag == "annotation":
+                return False
             if current == updated:
                 return False
             if not self._owned(current, note.path):
@@ -473,6 +623,9 @@ class Vault:
         for note in notes:
             try:
                 legacy = self._target(note.path)
+                if note.tag == "annotation":
+                    placements.append(_Placement(note, note.path))
+                    continue
                 if note.tag == "index":
                     placements.append(_Placement(note, note.path))
                     continue
@@ -514,7 +667,6 @@ class Vault:
     def sync(self) -> tuple[int, list[str]]:
         self.initialize()
         updated = 0
-        # Serialize export snapshots with stage commits from this database.
         with self.store.transaction():
             placements = self._plan_placements(render(self.store))
             destinations = {
@@ -523,6 +675,11 @@ class Vault:
                 if placement.destination is not None
             }
             conflicts = [item.conflict for item in placements if item.conflict is not None]
+            conflict_notes = {
+                placement.note.path: placement.conflict
+                for placement in placements
+                if placement.conflict is not None
+            }
             for placement in placements:
                 if placement.conflict is not None:
                     continue
@@ -531,7 +688,29 @@ class Vault:
                     body = WIKI_TARGET.sub(
                         lambda match: destinations.get(match[0], match[0]), note.body
                     )
-                    updated += self._write(replace(note, body=body), path=destinations[note.path])
+                    updated += self._write(replace(note, body=body), path=placement.destination)
+                except EngineError as exc:
+                    conflicts.append(str(exc))
+                    conflict_notes[note.path] = str(exc)
+
+            for placement in placements:
+                note = placement.note
+                if note.path not in conflict_notes:
+                    continue
+                preview_path = f"ConflictPreviews/{digest(note.path)[:20]}-preview"
+                body = WIKI_TARGET.sub(
+                    lambda match: destinations.get(match[0], match[0]), note.body
+                )
+                try:
+                    updated += self._write(
+                        Note(note.path, note.title, body, note.tag), path=preview_path
+                    )
+                    message = (
+                        f"{conflict_notes[note.path]} Updated projection preview: "
+                        f"{preview_path}.md."
+                    )
+                    index = conflicts.index(conflict_notes[note.path])
+                    conflicts[index] = message
                 except EngineError as exc:
                     conflicts.append(str(exc))
 

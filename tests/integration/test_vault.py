@@ -15,8 +15,10 @@ def test_preserves_manual_note_and_user_edits(tmp_path: Path):
         index.write_text(manual)
         vault = Vault(root, store)
         count, conflicts = vault.sync()
-        assert count == 0
+        assert count == 1
         assert "Preserved" in conflicts[0]
+        assert "ConflictPreviews/" in conflicts[0]
+        assert list((root / "ConflictPreviews").glob("*-preview.md"))
         assert index.read_text() == manual
         index.rename(root / "preserved.md")
         assert vault.sync() == (1, [])

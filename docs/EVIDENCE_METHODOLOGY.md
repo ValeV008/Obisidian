@@ -32,11 +32,11 @@ of the span. Its interpretation and applicability still need human review.
 | Verdict | Rule |
 | --- | --- |
 | `NOT_EMPIRICALLY_VERIFIABLE` | Claim is outside empirical verification as stated |
-| `UNVERIFIED` | No assessable relevant publication in the bounded results |
-| `INCONCLUSIVE` | Relevant evidence is mixed, direction is unclear across the appraisals, or support and contradiction both appear |
-| `CONTRADICTED` | Relevant appraisals report contradiction with no recorded support or mixed result |
-| `SUPPORTED` | At least one relevant appraisal reports support with no recorded contradiction or mixed result |
-| `PARTIALLY_SUPPORTED` | Relevant appraisals report partial support with no recorded support, contradiction or mixed result |
+| `UNVERIFIED` | No directly applicable relevant publication in the bounded results |
+| `INCONCLUSIVE` | Directly applicable evidence is mixed, direction is unclear across the appraisals, or support and contradiction both appear |
+| `CONTRADICTED` | Directly applicable appraisals report contradiction with no recorded support or mixed result |
+| `SUPPORTED` | At least one directly applicable appraisal reports support with no recorded contradiction or mixed result |
+| `PARTIALLY_SUPPORTED` | Directly applicable appraisals report partial support with no recorded support, contradiction or mixed result |
 
 Verdict assignment is deterministic. A short conclusion template is tied to the verdict and the
 claim scope. Relevant appraisals under this limited workflow receive `VERY_LOW` provisional
@@ -49,3 +49,9 @@ formal GRADE assessment or treatment recommendation.
 Provider results can change. Query text, intent, provider, time, hit rank, snapshots, exact quotes,
 reasoner identity, prompt version, and assessment time are retained for audit. Human interpretation
 and the underlying live search can vary across runs.
+
+Decision policy `scope-aware-1` gates direction on population, intervention, dose, comparator,
+outcome, and time horizon. If a stated dimension is clearly mismatched, the appraisal remains in the
+evidence record but cannot determine the verdict. Missing details stay unknown. If the claim leaves
+a dimension unstated, that dimension does not exclude an appraisal. This policy does not yet weight
+study overlap, design quality, or risk of bias.

@@ -40,6 +40,7 @@ uv run knowledge claims list
 uv run knowledge claims show CLAIM_ID
 uv run knowledge status
 uv run knowledge review --outdated --days 180
+uv run --env-file .env knowledge review --refresh CLAIM_ID
 ```
 
 Open `KnowledgeVault/Indexes/Knowledge.md` in Obsidian. Live processing sends transcript segments
@@ -48,9 +49,24 @@ Use the offline demo for a workflow with no provider calls.
 
 Both `ingest` and `process` accept `--title`, `--author`, `--url`, and `--published YYYY-MM-DD`.
 UTF-8 `.txt`, `.md`, and `.srt` are supported. In line-based transcripts, a prefix like
-`[00:03:12] Alex: ...` supplies timestamp and speaker. SRT cues supply start and end timestamps and
-can include a speaker prefix. These formats preserve supplied timing and attribution. They require
-no audio transcription or speaker inference.
+`[00:03:12] Alex: ...` supplies timestamp and speaker. SRT and WebVTT cues preserve timing,
+speaker labels when supplied, and source offsets. Neighboring subtitle cues are joined into
+sentence or speaker-turn context while retaining a per-cue source map.
+
+For RSS episodes, import a feed item and its published Podcasting 2.0 transcript or attach a local
+transcript:
+
+```bash
+uv run knowledge podcast-import https://example.org/feed.xml --episode-url https://example.org/episode
+uv run knowledge podcast-import https://example.org/episode
+uv run knowledge podcast-import https://example.org/feed.xml --episode-url https://example.org/episode --transcript ./episode.srt
+uv run knowledge podcast-import https://example.org/feed.xml --episode-url https://example.org/episode --speaker Avery --speaker-disclosure "No relevant financial interests" --disclosure-timestamp 00:12:30
+```
+
+An episode page can be supplied directly when it advertises an RSS alternate link. If the feed has
+no transcript, the episode metadata is still recorded and its note explains how to
+attach a transcript. Repeated imports use the canonical episode identity; once a transcript is
+attached, importing a different transcript for that same identity is rejected for review.
 
 ### Run or retry individual stages
 
@@ -62,17 +78,15 @@ uv run --env-file .env knowledge evaluate --pending
 uv run knowledge sync
 ```
 
-`status` shows pending, failed, and complete stages and recent failures. Fix a temporary provider
-error or increase a limit and repeat the failed stage or the original `process` command. Completed
-extraction segments are reused, including segments that returned no claims. Claims and research
-jobs become available once all segments for the source have completed. A request interrupted
-before its result is saved can be repeated. Research and evaluation roll back the whole stage on
-failure and can repeat provider calls. Batch commands continue processing other items when one
-fails and return a nonzero exit status if failures occurred.
+`status` shows pending, failed, and complete stages, research rounds, searches with no results and
+provider-limit failures. Completed extraction, search and appraisal checkpoints are reused when
+you resume. A request interrupted before its checkpoint commits can be repeated. Batch commands
+continue processing other items when one fails and return a nonzero exit status if failures occurred.
 
-Existing SQLite databases upgrade automatically to schema version 2 on open. Sources marked
-complete in version 1 remain complete. Previously failed or pending extractions start at the
-first segment because version 1 saved extraction results only after the whole source succeeded.
+Existing SQLite databases upgrade automatically to schema version 5 on open. Earlier assessments
+and snapshots are retained and associated with an initial research round. `review --refresh` starts
+or resumes a new round for one claim; the prior assessment remains current until the refresh
+completes.
 
 ## Configuration
 
@@ -98,8 +112,8 @@ Global options go before the command, for example
 `uv run knowledge --db ./research.sqlite3 --vault ./MyVault sync`. The vault contains a
 `.knowledge-engine.json` ownership marker tied to the database. Back up these together and keep
 manual notes in the same vault under their own names. The exporter reports a conflict when it
-encounters a manual or edited generated note, preserves that file, and continues exporting other
-notes.
+encounters a manual or edited generated note, preserves that file, writes the updated projection to
+`ConflictPreviews/`, and continues exporting other notes.
 
 Generated notes use short titles in Obsidian's graph and keep the full titles inside each note.
 To refresh a vault created with hashed filenames, run `uv run --offline knowledge sync` or
@@ -107,10 +121,14 @@ To refresh a vault created with hashed filenames, run `uv run --offline knowledg
 readable paths and refreshes generated links. Update any links you wrote by hand that target the
 old filenames.
 
-The MVP uses exact contextual claim keys and bounded, abstract-only searches. Conclusions are
-provisional research summaries. Every assessment is queued for human review, including health
-claims. Review commands list tasks and filter by age. Automated reruns, review resolution, audio,
-full-text retrieval, and semantic deduplication are future work.
+Searches remain bounded to Europe PMC abstracts. Population, intervention, dose, comparator,
+outcome and time horizon scope gaps or mismatches gate whether appraisal direction can determine a
+verdict; missing applicability stays unknown. Conclusions remain
+provisional and every assessment is queued for human review, including health claims. `status`
+reports request attempts, reserved output-token counts and provider-reported output tokens when
+available. The source
+note is the episode reading view and links to a separate user-owned annotation note. Audio, full-text
+retrieval, deeper study-quality weighting, and semantic deduplication remain future work.
 
 ## Development
 

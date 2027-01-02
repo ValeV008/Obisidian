@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -6,7 +7,7 @@ import pytest
 
 from knowledge_engine.config import EngineError, Settings
 from knowledge_engine.ingestion import LocalTranscripts
-from knowledge_engine.models import Extraction, Mode
+from knowledge_engine.models import ClaimDraft, Extraction, Mode
 from knowledge_engine.providers.demo import (
     INTERVENTION,
     OPINION,
@@ -148,19 +149,29 @@ def test_migration_preserves_existing_assessments_attempts_and_vault(tmp_path):
         Vault(config.vault, store).sync()
         notes = {path: path.read_bytes() for path in config.vault.rglob("*.md")}
         assert notes
-        # The schema change is additive. Remove the new table to restore the v1 layout.
+        # Restore the populated schema-v2 layout before exercising later migrations.
         with store.transaction():
-            store.db.execute("DROP TABLE extraction_checkpoints")
-            store.db.execute("PRAGMA user_version = 1")
+            store.db.execute("DROP TABLE provider_usage")
+            store.db.execute("DROP TABLE research_round_appraisals")
+            store.db.execute("DROP TABLE research_round_hits")
+            store.db.execute("DROP TABLE research_round_queries")
+            store.db.execute("ALTER TABLE evaluations DROP COLUMN research_run_id")
+            store.db.execute("DROP TABLE research_rounds")
+            store.db.execute("DROP TABLE appraisal_checkpoints")
+            store.db.execute("DROP TABLE research_query_checkpoints")
+            store.db.execute("ALTER TABLE extraction_checkpoints DROP COLUMN input_identity")
+            store.db.execute("PRAGMA user_version = 2")
 
     with closing(Store(config.database, config.mode)) as store:
-        assert store.db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert store.db.execute("PRAGMA user_version").fetchone()[0] == 5
         assert store.instance_id == instance_id
         assert [store.claim_detail(key) for key in store.source_claims(source.id)] == claims
         assert Vault(config.vault, store).sync() == (0, [])
         assert {path: path.read_bytes() for path in notes} == notes
         assert store.pending("extract") == [pending.id]
-        assert store.db.execute("SELECT count(*) FROM extraction_checkpoints").fetchone()[0] == 0
+        assert store.db.execute("SELECT count(*) FROM extraction_checkpoints").fetchone()[0] == len(
+            segments
+        )
         assert store.db.execute("PRAGMA foreign_key_check").fetchall() == []
         reasoner = RecordingReasoner()
         workflow = Workflow(store, reasoner, DemoLiterature(), config)
@@ -188,8 +199,61 @@ def test_migration_checks_profile_before_upgrading_and_can_reopen(tmp_path):
 
     for _ in range(2):
         with closing(Store(config.database, config.mode)) as store:
-            assert store.db.execute("PRAGMA user_version").fetchone()[0] == 2
+            assert store.db.execute("PRAGMA user_version").fetchone()[0] == 5
             assert store.instance_id == "legacy-vault-id"
             assert (
                 store.db.execute("SELECT count(*) FROM extraction_checkpoints").fetchone()[0] == 0
             )
+
+
+def test_two_hour_fixture_resume_matches_uninterrupted_run(tmp_path):
+    fixture = Path(__file__).parents[1] / "fixtures" / "two-hour-podcast.srt"
+    source, segments = LocalTranscripts(10_000).read(fixture)
+    assert segments[-1].timestamp == "01:59:59,100"
+    assert any(not span.owned for span in segments[-1].source_map)
+    claim_text = (
+        "At the end, alternating amber desk lights improves symbol sorting accuracy in adults."
+    )
+
+    class LateClaimReasoner(DemoReasoner):
+        def __init__(self, fail_at=None):
+            self.fail_at = fail_at
+            self.calls = []
+
+        def generate(self, contract, instruction, data):
+            if contract is Extraction:
+                ordinal = data["index"]
+                self.calls.append(ordinal)
+                if ordinal == self.fail_at:
+                    raise EngineError("fixture interruption")
+                if claim_text not in data["text"]:
+                    return Extraction(claims=[])
+                draft = DemoReasoner._extract(INTERVENTION)["claims"][0]
+                draft.update(original=claim_text, excerpt=claim_text, statement=claim_text)
+                return Extraction(claims=[ClaimDraft.model_validate_json(json.dumps(draft))])
+            return super().generate(contract, instruction, data)
+
+    uninterrupted_config = configuration(tmp_path / "complete")
+    with closing(Store(uninterrupted_config.database, uninterrupted_config.mode)) as store:
+        store.ingest(source, segments)
+        reasoner = LateClaimReasoner()
+        Workflow(store, reasoner, DemoLiterature(), uninterrupted_config).process(source.id)
+        complete_ids = store.source_claims(source.id)
+        complete_evidence = store.claim_detail(complete_ids[0])["evaluations"][0]["evidence"]
+
+    interrupted_config = configuration(tmp_path / "resume")
+    with closing(Store(interrupted_config.database, interrupted_config.mode)) as store:
+        store.ingest(source, segments)
+        interrupted = LateClaimReasoner(fail_at=2)
+        with pytest.raises(EngineError, match="fixture interruption"):
+            Workflow(store, interrupted, DemoLiterature(), interrupted_config).extract(source.id)
+        resumed = LateClaimReasoner()
+        Workflow(store, resumed, DemoLiterature(), interrupted_config).process(source.id)
+        resumed_ids = store.source_claims(source.id)
+        detail = store.claim_detail(resumed_ids[0])
+        assert resumed.calls == [2]
+        assert detail["occurrences"][0]["provenance"]["excerpt_spans"][0]["timestamp"] == (
+            "01:59:58,000"
+        )
+        assert complete_ids == resumed_ids
+        assert detail["evaluations"][0]["evidence"] == complete_evidence

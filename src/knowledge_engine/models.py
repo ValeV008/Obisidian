@@ -87,15 +87,44 @@ class Design(StrEnum):
     UNKNOWN = "unknown"
 
 
+class SpeakerDisclosure(Contract):
+    speaker: str
+    disclosure: str
+    source_url: str | None
+    timestamp: str | None
+
+    @model_validator(mode="after")
+    def require_provenance(self) -> "SpeakerDisclosure":
+        if not self.speaker.strip() or not self.disclosure.strip():
+            raise ValueError("Speaker and disclosure text are required")
+        if not self.source_url and not self.timestamp:
+            raise ValueError("Speaker disclosure requires a source URL or timestamp")
+        return self
+
+
 class Source(Contract):
     id: str
     locator: str
     title: str
+    canonical_id: str | None = None
     url: str | None = None
     author: str | None = None
     published: date | None = None
+    transcript_origin: str | None = None
+    speaker_disclosures: list[SpeakerDisclosure] = Field(default_factory=list)
     transcript: str
     ingested_at: datetime
+
+
+class CueSpan(Contract):
+    analysis_start: int
+    analysis_end: int
+    source_start: int
+    source_end: int
+    timestamp: str | None
+    end_timestamp: str | None
+    speaker: str | None
+    owned: bool = True
 
 
 class Segment(Contract):
@@ -105,6 +134,7 @@ class Segment(Contract):
     timestamp: str | None
     end_timestamp: str | None
     speaker: str | None
+    source_map: list[CueSpan] = Field(default_factory=list)
 
 
 class ClaimDraft(Contract):
@@ -120,6 +150,8 @@ class ClaimDraft(Contract):
     intervention: str | None
     dosage: str | None
     outcome: str | None
+    comparator: str | None = None
+    time_horizon: str | None = None
 
     @model_validator(mode="after")
     def check_claim(self) -> "ClaimDraft":
@@ -219,6 +251,7 @@ class Appraisal(Contract):
     risk_of_bias: str | None
     conflicts_of_interest: str | None
     limitations: list[str]
+    time_horizon: str | None = None
 
     @field_validator("sample_size")
     @classmethod
@@ -247,6 +280,7 @@ class Synthesis(Contract):
 class Evaluation(Synthesis):
     claim_id: str
     version: int
+    decision_policy: str = "legacy-presence-0"
     assessed_at: datetime
     supporting: list[str]
     contradicting: list[str]

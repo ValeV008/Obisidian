@@ -54,6 +54,9 @@ class OpenAI:
             headers={"Authorization": f"Bearer {self.settings.api_key.get_secret_value()}"},
             json=payload,
         )
+        usage = response.get("usage")
+        if isinstance(usage, dict) and isinstance(usage.get("output_tokens"), int):
+            self.http.budget.report_output(usage["output_tokens"])
         if response.get("status") != "completed":
             raise EngineError("OpenAI did not complete the structured response.")
         try:

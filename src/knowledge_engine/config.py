@@ -72,6 +72,9 @@ class Budget:
     def __init__(self, settings: Settings):
         self.requests = settings.max_requests
         self.output_tokens = settings.max_output_tokens
+        self.requests_used = 0
+        self.reserved_output_tokens = 0
+        self.reported_output_tokens = 0
 
     def reserve(self, tokens: int) -> None:
         if self.requests < 1:
@@ -80,3 +83,9 @@ class Budget:
             raise EngineError("Output token limit reached. Increase KNOWLEDGE_MAX_OUTPUT_TOKENS.")
         self.requests -= 1
         self.output_tokens -= tokens
+        self.requests_used += 1
+        self.reserved_output_tokens += tokens
+
+    def report_output(self, tokens: int) -> None:
+        if tokens >= 0:
+            self.reported_output_tokens += tokens
