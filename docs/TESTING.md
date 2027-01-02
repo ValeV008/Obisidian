@@ -16,8 +16,10 @@ links, review metadata, export idempotency, manual note protection, profile isol
 
 Offline extraction recovery tests reopen SQLite after an interruption or provider failure and count
 model calls during the retry. They cover empty responses, invalid excerpts, and an interrupted
-claim publication after every checkpoint has committed. Migration tests open version 1 databases
-and check preserved assessments, attempts, vault ownership, and byte-identical reprojection.
+claim publication after every checkpoint has committed. The two-hour transcript test compares the
+complete claim details, including occurrences and evidence, and the generated Markdown between an
+uninterrupted run and a resumed run. Migration tests upgrade a populated schema-v2 database and
+check preserved assessments, attempts, vault ownership, and byte-identical reprojection.
 
 To smoke test Europe PMC with a public query, run the snippet below after installation. It sends
 one provider request. OpenAI live smoke testing requires an authorized API key and a transcript

@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -38,6 +39,22 @@ class RecordingReasoner(DemoReasoner):
 
 def configuration(tmp_path: Path) -> Settings:
     return Settings(database=tmp_path / "demo.db", vault=tmp_path / "vault", mode=Mode.DEMO)
+
+
+def normalized_notes(root: Path) -> dict[Path, bytes]:
+    notes = {}
+    for path in root.rglob("*.md"):
+        content = path.read_bytes()
+        content = re.sub(rb"(?m)^- \*\*Ingested\*\* .*?$", b"- **Ingested** normalized", content)
+        content = re.sub(rb"\b[0-9a-f]{32}\b", b"normalized-id", content)
+        content = re.sub(
+            rb"\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b",
+            b"normalized-time",
+            content,
+        )
+        content = re.sub(rb"(?m)^(knowledge_engine_digest: )[0-9a-f]+$", rb"\1normalized", content)
+        notes[path.relative_to(root)] = content
+    return notes
 
 
 def transcript(tmp_path: Path, text: str, name: str = "transcript.txt"):
@@ -239,7 +256,19 @@ def test_two_hour_fixture_resume_matches_uninterrupted_run(tmp_path):
         reasoner = LateClaimReasoner()
         Workflow(store, reasoner, DemoLiterature(), uninterrupted_config).process(source.id)
         complete_ids = store.source_claims(source.id)
-        complete_evidence = store.claim_detail(complete_ids[0])["evaluations"][0]["evidence"]
+        complete_details = [store.claim_detail(claim_id) for claim_id in complete_ids]
+        complete_assessments = [
+            [
+                {
+                    key: evaluation[key]
+                    for key in ("verdict", "certainty", "human_review_required", "evidence")
+                }
+                for evaluation in detail["evaluations"]
+            ]
+            for detail in complete_details
+        ]
+        Vault(uninterrupted_config.vault, store).sync()
+        complete_notes = normalized_notes(uninterrupted_config.vault)
 
     interrupted_config = configuration(tmp_path / "resume")
     with closing(Store(interrupted_config.database, interrupted_config.mode)) as store:
@@ -256,4 +285,23 @@ def test_two_hour_fixture_resume_matches_uninterrupted_run(tmp_path):
             "01:59:58,000"
         )
         assert complete_ids == resumed_ids
-        assert detail["evaluations"][0]["evidence"] == complete_evidence
+        resumed_details = [store.claim_detail(claim_id) for claim_id in resumed_ids]
+        assert [detail["claim"] for detail in resumed_details] == [
+            detail["claim"] for detail in complete_details
+        ]
+        assert [detail["occurrences"] for detail in resumed_details] == [
+            detail["occurrences"] for detail in complete_details
+        ]
+        assert [
+            [
+                {
+                    key: evaluation[key]
+                    for key in ("verdict", "certainty", "human_review_required", "evidence")
+                }
+                for evaluation in detail["evaluations"]
+            ]
+            for detail in resumed_details
+        ] == complete_assessments
+        Vault(interrupted_config.vault, store).sync()
+        resumed_notes = normalized_notes(interrupted_config.vault)
+        assert resumed_notes == complete_notes
